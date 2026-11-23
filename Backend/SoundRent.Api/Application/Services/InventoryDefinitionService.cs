@@ -278,7 +278,8 @@ public class InventoryDefinitionService : IInventoryDefinitionService
     public async Task ValidateOrderInventorySerialsAsync(
         IReadOnlyCollection<OrderLoanedEquipmentDto> items,
         int? excludeOrderId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? knownSerialCodesOnExcludedOrder = null)
     {
         _logger.LogInformation(
             "[SerialAvailability] ValidateOrderInventorySerials START excludeOrderId={ExcludeOrderId} itemCount={ItemCount} items={Items}",
@@ -310,16 +311,42 @@ public class InventoryDefinitionService : IInventoryDefinitionService
         var reservedByDef = excludeOrderId is int orderId
             ? await GetAssignedCodesForOrderAsync(orderId, cancellationToken)
             : new Dictionary<int, HashSet<string>>();
+        // Flat set of every serial currently on the excluded order (DB + caller-provided entity).
+        var codesOnExcludedOrder = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (knownSerialCodesOnExcludedOrder is { Count: > 0 })
+        {
+            foreach (var code in knownSerialCodesOnExcludedOrder)
+            {
+                var trimmed = (code ?? string.Empty).Trim();
+                if (trimmed.Length > 0)
+                {
+                    codesOnExcludedOrder.Add(trimmed);
+                }
+            }
+        }
+
+        foreach (var set in reservedByDef.Values)
+        {
+            codesOnExcludedOrder.UnionWith(set);
+        }
+
+        if (excludeOrderId is int excludedOrderIdForFlat)
+        {
+            codesOnExcludedOrder.UnionWith(
+                await GetAllSerialCodesOnOrderAsync(excludedOrderIdForFlat, cancellationToken));
+        }
+
         var activeByDef = await GetActiveAssignedCodesAsync(
             excludeOrderId is int excluded ? new HashSet<int> { excluded } : null,
             cancellationToken);
         var claimedInRequest = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         _logger.LogInformation(
-            "[SerialAvailability] ValidateOrderInventorySerials catalogLines={Lines} activeTaken={Active} reservedOnOrder={Reserved}",
+            "[SerialAvailability] ValidateOrderInventorySerials catalogLines={Lines} activeTaken={Active} reservedOnOrder={Reserved} flatCodesOnOrder=[{Flat}]",
             string.Join("; ", catalogLines.Select(x => $"defId={x.DefinitionId}")),
             FormatTakenMap(activeByDef),
-            FormatTakenMap(reservedByDef));
+            FormatTakenMap(reservedByDef),
+            string.Join(",", codesOnExcludedOrder.OrderBy(c => c)));
 
         foreach (var (definitionId, item) in catalogLines)
         {
@@ -378,25 +405,37 @@ public class InventoryDefinitionService : IInventoryDefinitionService
                         $"הקוד \"{entry.Code}\" נבחר יותר מפעם אחת בהשאלה זו ({label})");
                 }
 
+                // Already on this order (any def-id key / loaded entity / flat DB notes) —
+                // including unreturned ("לא הוחזר") and returned ("הוחזר"). Never treat as occupied.
+                var isOnExcludedOrder = excludeOrderId is not null
+                    && (reserved.Contains(entry.Code)
+                        || codesOnExcludedOrder.Contains(entry.Code));
+                if (isOnExcludedOrder)
+                {
+                    _logger.LogInformation(
+                        "[SerialAvailability] Validate SKIP already-on-order defId={DefId} label={Label} code={Code} excludeOrderId={ExcludeOrderId}",
+                        definitionId, label, entry.Code, excludeOrderId);
+                    continue;
+                }
+
                 var unavailableByStatus = statusByCode.TryGetValue(entry.Code, out var status)
                     && status is AccessorySerialPhysicalStatus.LoanedOut
                         or AccessorySerialPhysicalStatus.Missing
                         or AccessorySerialPhysicalStatus.InRepair;
                 var unavailableByActiveLoan = active.Contains(entry.Code);
-                var isReserved = reserved.Contains(entry.Code);
 
                 _logger.LogInformation(
-                    "[SerialAvailability] Validate CHECK defId={DefId} label={Label} code={Code} status={Status} unavailableByStatus={ByStatus} unavailableByActiveLoan={ByLoan} isReservedOnOrder={Reserved} → {Decision}",
+                    "[SerialAvailability] Validate CHECK defId={DefId} label={Label} code={Code} status={Status} unavailableByStatus={ByStatus} unavailableByActiveLoan={ByLoan} isOnExcludedOrder={OnOrder} → {Decision}",
                     definitionId,
                     label,
                     entry.Code,
                     statusByCode.TryGetValue(entry.Code, out var st) ? st.ToString() : "(missing)",
                     unavailableByStatus,
                     unavailableByActiveLoan,
-                    isReserved,
-                    (unavailableByStatus || unavailableByActiveLoan) && !isReserved ? "REJECT taken" : "ALLOW");
+                    isOnExcludedOrder,
+                    unavailableByStatus || unavailableByActiveLoan ? "REJECT taken" : "ALLOW");
 
-                if ((unavailableByStatus || unavailableByActiveLoan) && !reserved.Contains(entry.Code))
+                if (unavailableByStatus || unavailableByActiveLoan)
                 {
                     throw new ValidationException(
                         $"הקוד \"{entry.Code}\" כרגע בחוץ (תפוס) ואינו זמין לבחירה ({label})");
@@ -692,6 +731,11 @@ public class InventoryDefinitionService : IInventoryDefinitionService
             FormatTakenMap(reservedByDef),
             definitions.Count);
 
+        // Codes on an excluded order stay selectable even if indexed under another def id.
+        var reservedAnyDef = new HashSet<string>(
+            reservedByDef.Values.SelectMany(v => v),
+            StringComparer.OrdinalIgnoreCase);
+
         var result = definitions.Select(def =>
         {
             loanedOutByDef.TryGetValue(def.Id, out var loanedOut);
@@ -711,7 +755,7 @@ public class InventoryDefinitionService : IInventoryDefinitionService
                         or AccessorySerialPhysicalStatus.Missing
                         or AccessorySerialPhysicalStatus.InRepair;
                     var unavailableByActiveLoan = loanedOut.Contains(s.Code);
-                    var isReserved = reserved.Contains(s.Code);
+                    var isReserved = reserved.Contains(s.Code) || reservedAnyDef.Contains(s.Code);
                     var isAvailable = isReserved || (!unavailableByStatus && !unavailableByActiveLoan);
 
                     if (!isAvailable || unavailableByStatus || unavailableByActiveLoan || isReserved)
@@ -1300,6 +1344,8 @@ public class InventoryDefinitionService : IInventoryDefinitionService
         int orderId,
         CancellationToken cancellationToken)
     {
+        // Include returned and unreturned notes: updating an order must never treat its own
+        // existing codes (including "לא הוחזר" / "הוחזר") as occupied by another loan.
         // Include IsCustomItem rows: legacy quick-loan saved catalog accessories as custom
         // with CustomItemName = display name. ResolveInventoryDefinitionId maps those back.
         var rows = await (
@@ -1307,7 +1353,6 @@ public class InventoryDefinitionService : IInventoryDefinitionService
             join note in _db.LoanedEquipmentNotes.AsNoTracking() on le.Id equals note.OrderLoanedEquipmentId
             where le.OrderId == orderId
                   && note.Content != null && note.Content != ""
-                  && !note.IsReturned
             select new
             {
                 le.InventoryDefinitionId,
@@ -1322,22 +1367,84 @@ public class InventoryDefinitionService : IInventoryDefinitionService
         var mappedPairs = new List<(int DefinitionId, string Code)>();
         foreach (var r in rows)
         {
-            var resolvedId = ResolveInventoryDefinitionId(
-                r.InventoryDefinitionId,
-                r.LoanedEquipmentType,
-                r.CustomItemName,
-                lookup);
-            if (resolvedId is not int defId || defId <= 0)
+            // Index under every plausible catalog id so DTO InventoryDefinitionId matches
+            // even when the stored line resolves via type/name to a different key.
+            foreach (var defId in CandidateInventoryDefinitionIds(
+                         r.InventoryDefinitionId,
+                         r.LoanedEquipmentType,
+                         r.CustomItemName,
+                         lookup))
             {
-                continue;
+                mappedPairs.Add((defId, r.Code));
             }
-
-            mappedPairs.Add((defId, r.Code));
         }
 
         var result = GroupCodesByDefinitionId(mappedPairs);
         await EnrichActiveAssignedFromAttachedMixersAsync(result, cancellationToken);
         return result;
+    }
+
+    /// <summary>Every non-empty serial note on the order (returned + unreturned), ignoring catalog id.</summary>
+    private async Task<HashSet<string>> GetAllSerialCodesOnOrderAsync(
+        int orderId,
+        CancellationToken cancellationToken)
+    {
+        var raw = await (
+            from le in _db.OrderLoanedEquipments.AsNoTracking()
+            join note in _db.LoanedEquipmentNotes.AsNoTracking() on le.Id equals note.OrderLoanedEquipmentId
+            where le.OrderId == orderId
+                  && note.Content != null && note.Content != ""
+            select note.Content!
+        ).ToListAsync(cancellationToken);
+
+        return raw
+            .Select(c => c.Trim())
+            .Where(c => c.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// All catalog ids that might identify this loaned line — stamped id, resolved id, type, and name.
+    /// Used so same-order reserved codes match validation keyed by the client's InventoryDefinitionId.
+    /// </summary>
+    private static IEnumerable<int> CandidateInventoryDefinitionIds(
+        int? inventoryDefinitionId,
+        LoanedEquipmentType? loanedEquipmentType,
+        string? customItemName,
+        (
+            Dictionary<int, int> ById,
+            Dictionary<LoanedEquipmentType, int> ByType,
+            Dictionary<string, int> ByName) lookup)
+    {
+        var seen = new HashSet<int>();
+        void TryAdd(int? id)
+        {
+            if (id is int value && value > 0)
+            {
+                seen.Add(value);
+            }
+        }
+
+        TryAdd(inventoryDefinitionId);
+        TryAdd(ResolveInventoryDefinitionId(
+            inventoryDefinitionId,
+            loanedEquipmentType,
+            customItemName,
+            lookup));
+
+        if (loanedEquipmentType is LoanedEquipmentType type
+            && lookup.ByType.TryGetValue(type, out var byTypeId))
+        {
+            TryAdd(byTypeId);
+        }
+
+        var name = (customItemName ?? string.Empty).Trim();
+        if (name.Length > 0 && lookup.ByName.TryGetValue(name, out var byNameId))
+        {
+            TryAdd(byNameId);
+        }
+
+        return seen;
     }
 
     private async Task<Dictionary<int, HashSet<string>>> GetAssignedCodesForOrdersAsync(

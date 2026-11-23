@@ -48,10 +48,15 @@ public interface IInventoryDefinitionService
         AccessorySerialPhysicalStatus status,
         CancellationToken cancellationToken = default);
 
+    /// <param name="knownSerialCodesOnExcludedOrder">
+    /// Optional serial codes already on <paramref name="excludeOrderId"/> (from the loaded order entity).
+    /// Used so updates never treat the order's own codes as occupied when definition-id mapping is ambiguous.
+    /// </param>
     Task ValidateOrderInventorySerialsAsync(
         IReadOnlyCollection<OrderLoanedEquipmentDto> items,
         int? excludeOrderId,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? knownSerialCodesOnExcludedOrder = null);
 
     Task SyncInventorySerialStatusForOrderAsync(
         IReadOnlyDictionary<int, HashSet<string>> priorAssignedByDefinitionId,

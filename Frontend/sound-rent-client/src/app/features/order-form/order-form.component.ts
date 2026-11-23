@@ -2136,20 +2136,31 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     inventoryDefinitionId: number,
     alreadySelected: string[] = []
   ): AccessorySerialOptionDto[] {
+    const reserved = new Set(
+      alreadySelected.map((c) => c.trim().toLowerCase()).filter((c) => c.length > 0)
+    );
     const availabilityMap = this.accessoryAvailabilityByDefinitionId();
     if (availabilityMap.has(inventoryDefinitionId)) {
       const live = this.sortSerialOptions(availabilityMap.get(inventoryDefinitionId) ?? []);
       if (live.length > 0) {
-        return live;
+        // Keep codes already on this order/row selectable even when live availability
+        // marks them occupied (e.g. unreturned / "לא הוחזר" still assigned to this order).
+        if (reserved.size === 0) {
+          return live;
+        }
+        return this.sortSerialOptions(
+          live.map((opt) => ({
+            serialCode: opt.serialCode,
+            isAvailable:
+              opt.isAvailable || reserved.has(opt.serialCode.trim().toLowerCase())
+          }))
+        );
       }
     }
     const def = this.inventoryStore.byId(inventoryDefinitionId);
     if (!def) {
       return [];
     }
-    const reserved = new Set(
-      alreadySelected.map((c) => c.trim().toLowerCase()).filter((c) => c.length > 0)
-    );
     const units = def.serialUnits ?? [];
     if (units.length > 0) {
       return this.sortSerialOptions(
@@ -2537,7 +2548,13 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       const match = this.serialOptionsForRow(rowIndex).find(
         (opt) => opt.serialCode.localeCompare(code, undefined, { sensitivity: 'accent' }) === 0
       );
-      if (match && !match.isAvailable && !this.isAccessorySerialSelected(rowIndex, code)) {
+      const alreadyOnThisOrder = this.isExistingRowSerialCode(rowIndex, code);
+      if (
+        match &&
+        !match.isAvailable &&
+        !alreadyOnThisOrder &&
+        !this.isAccessorySerialSelected(rowIndex, code)
+      ) {
         this.toast.warning(`קוד "${code}" כרגע תפוס ואינו זמין לבחירה`);
         return;
       }
@@ -3387,6 +3404,22 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     }
   }
 
+  /**
+   * True when the code already belongs to this equipment row on the current order
+   * (`initialCodes`) or has a recorded return status (returned / not-returned).
+   * Such codes must not be treated as "occupied by another loan".
+   */
+  private isExistingRowSerialCode(rowIndex: number, code: string): boolean {
+    const initial = (this.getRowGroup(rowIndex).get('initialCodes')?.value as string[] | null) ?? [];
+    if (initial.some((c) => this.isSameSerialCode(String(c), code))) {
+      return true;
+    }
+    return (
+      this.isAccessorySerialLocked(rowIndex, code) ||
+      this.isAccessorySerialNotReturned(rowIndex, code)
+    );
+  }
+
   private validateSelectedSerialAvailability(): string | null {
     const claimed = new Set<string>();
     for (let i = 0; i < this.equipmentList.length; i++) {
@@ -3407,6 +3440,12 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
           return `הקוד "${code}" נבחר יותר מפעם אחת בהשאלה זו (${label})`;
         }
         claimed.add(claimKey);
+
+        // Existing order codes (including unreturned / returned) stay valid even when
+        // live availability marks them occupied because of this order's own assignment.
+        if (this.isExistingRowSerialCode(i, code)) {
+          continue;
+        }
 
         const match = options.find(
           (opt) => opt.serialCode.localeCompare(code, undefined, { sensitivity: 'accent' }) === 0

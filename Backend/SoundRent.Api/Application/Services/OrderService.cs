@@ -171,7 +171,8 @@ public class OrderService : IOrderService
         await _inventoryDefinitions.ValidateOrderInventorySerialsAsync(
             dto.LoanedEquipments,
             excludeOrderId: id,
-            cancellationToken);
+            cancellationToken,
+            knownSerialCodesOnExcludedOrder: CollectSerialCodesOnOrder(existing));
         var priorEquipmentIds = OrderMapper
             .NormalizeEquipmentDefinitionIds(existing.Equipments.Select(e => e.EquipmentDefinitionId))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1295,6 +1296,28 @@ public class OrderService : IOrderService
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// All serial codes currently on the order (returned and unreturned), regardless of catalog id.
+    /// Used so update validation never blocks the order's own codes as "occupied".
+    /// </summary>
+    private static HashSet<string> CollectSerialCodesOnOrder(Order order)
+    {
+        var codes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in order.LoanedEquipments)
+        {
+            foreach (var note in line.Notes ?? [])
+            {
+                var code = (note.Content ?? string.Empty).Trim();
+                if (code.Length > 0)
+                {
+                    codes.Add(code);
+                }
+            }
+        }
+
+        return codes;
     }
 
     private static void MergeReturnedSerialStateFromExisting(
