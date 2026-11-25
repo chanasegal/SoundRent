@@ -127,6 +127,11 @@ import {
   isValidIsraeliPhone,
   optionalIsraeliPhoneValidator
 } from '../../core/validators/israeli-phone.validator';
+import {
+  DuplicateShiftConfirmationSession,
+  ShiftConflictDialogLock,
+  shiftSetSignature
+} from './duplicate-shift-confirmation';
 
 /** Subtle footer/header feedback for background order persistence. */
 type AutoSaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'conflict';
@@ -137,6 +142,10 @@ interface SaveOptions {
   allowDoubleBooking?: boolean;
   /** Called once the HTTP save settles (success or failure). Used to leave only after persist. */
   afterSettled?: () => void;
+  /** Availability probe failed while leaving the form: navigate anyway. */
+  leaveOnProbeError?: boolean;
+  /** Explicit leave asks again after Cancel. Ordinary autosave does not. Manual save always re-asks. */
+  repromptIfDeclined?: boolean;
 }
 
 const DUPLICATE_SHIFT_CONFIRM = {
@@ -603,9 +612,19 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   private pendingManualSave: SaveOptions | null = null;
   private suppressAutoSave = false;
   private lastSavedPayloadKey: string | null = null;
-  /** Payload key the user declined to double-book — avoid re-prompting until the form changes. */
-  private doubleBookingDeclinedKey: string | null = null;
-  private shiftConflictDialogOpen = false;
+  /**
+   * Accepted and declined duplicate-shift answers for this form instance only.
+   * Each answer is scoped to the current order (or the temporary new-booking index) and its shift set.
+   */
+  private readonly shiftConfirmation = new DuplicateShiftConfirmationSession();
+  /** Prevents a second duplicate-shift dialog while one is already open. */
+  private readonly shiftDialogLock = new ShiftConflictDialogLock();
+  /** Bumped when a new availability probe starts or the form is cleared. Stale responses are ignored. */
+  private shiftConflictProbeToken = 0;
+  /** Invalidates Accept/Reject handlers after the form is cleared. */
+  private shiftConflictEpoch = 0;
+  /** True while the pre-save availability probe is in flight (the dialog is not open yet). */
+  private duplicateShiftCheckActive = false;
   /** True during pagehide/beforeunload — ConfirmDialog cannot block unload. */
   private documentUnloading = false;
   private autoSaveBadgeClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3101,6 +3120,12 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       return;
     }
 
+    // The duplicate-shift dialog or its availability probe owns the gate.
+    // Leaving now would abandon that decision or stack a second dialog.
+    if (this.shiftDialogLock.isOpen || this.duplicateShiftCheckActive) {
+      return;
+    }
+
     if (
       this.suppressAutoSave ||
       this.saveInFlight ||
@@ -3140,37 +3165,11 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
         return;
       }
 
-      // Hold the gate across the conflict check so debounce/blur cannot start a parallel PUT.
-      this.saveInFlight = true;
-      this.autoSaveBusy = true;
-
-      forkJoin(payloads.map((p) => this.hasAnyBookingConflict(p))).subscribe({
-        next: (conflictFlags) => {
-          if (conflictFlags.some((c) => c)) {
-            this.releaseSaveGate();
-            this.promptDuplicateShiftConfirm({
-              onAccept: () => {
-                this.doubleBookingDeclinedKey = null;
-                // Wait for persist so the weekly board remounts against committed data.
-                this.executeSaveRequests(
-                  payloads.map((p) => ({ ...p, allowDoubleBooking: true })),
-                  { mode: 'auto', afterSettled: leave }
-                );
-              },
-              onReject: () => {
-                this.doubleBookingDeclinedKey = key;
-                this.setAutoSaveStatus('conflict');
-              }
-            });
-            return;
-          }
-
-          this.executeSaveRequests(payloads, { mode: 'auto', afterSettled: leave });
-        },
-        error: () => {
-          this.releaseSaveGate();
-          leave();
-        }
+      this.performSave({
+        mode: 'auto',
+        afterSettled: leave,
+        leaveOnProbeError: true,
+        repromptIfDeclined: true
       });
     });
   }
@@ -3423,7 +3422,6 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       this.toast.error(serialError);
       return;
     }
-    this.doubleBookingDeclinedKey = null;
     this.confirmSoftSaveWarningsOrProceed(() =>
       this.performSave({ mode: 'auto', allowDoubleBooking: true })
     );
@@ -3853,61 +3851,45 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       this.submitting.set(true);
     }
 
-    const forceDoubleBooking = options.allowDoubleBooking === true;
-    const conflictChecks$ = forceDoubleBooking
-      ? of(payloads.map(() => false))
-      : forkJoin(payloads.map((p) => this.hasAnyBookingConflict(p)));
+    if (options.allowDoubleBooking === true) {
+      this.shiftConfirmation.acceptPayloads(this.editingId(), payloads);
+      this.executeSaveRequests(
+        payloads.map((payload) => ({ ...payload, allowDoubleBooking: true })),
+        options
+      );
+      return;
+    }
 
-    conflictChecks$.subscribe({
+    this.probeAndResolveDuplicateShift(payloads, options);
+  }
+
+  /**
+   * Availability probe for the captured payloads. The save gate stays held so blur,
+   * debounce, and leave cannot start a second probe or a second dialog.
+   */
+  private probeAndResolveDuplicateShift(payloads: OrderCreateUpdateDto[], options: SaveOptions): void {
+    this.duplicateShiftCheckActive = true;
+    const token = ++this.shiftConflictProbeToken;
+    forkJoin(payloads.map((payload) => this.hasAnyBookingConflict(payload))).subscribe({
       next: (conflictFlags) => {
-        const hasConflict = conflictFlags.some((c) => c);
-        if (hasConflict && !forceDoubleBooking) {
-          const key = this.payloadKey(payloads);
-
-          // Unload cannot host a modal — abort rather than silently force-saving.
-          if (this.documentUnloading) {
-            this.releaseSaveGate();
-            this.setAutoSaveStatus('conflict');
-            this.flushPendingSave();
-            return;
-          }
-
-          // User already cancelled for this exact payload; keep badge, don't re-prompt.
-          if (options.mode === 'auto' && key === this.doubleBookingDeclinedKey) {
-            this.releaseSaveGate();
-            this.setAutoSaveStatus('conflict');
-            this.flushPendingSave();
-            return;
-          }
-
-          // Dialog is open — release the gate so Accept can start a fresh save.
-          this.releaseSaveGate();
-          this.promptDuplicateShiftConfirm({
-            onAccept: () => {
-              this.doubleBookingDeclinedKey = null;
-              this.performSave({ ...options, allowDoubleBooking: true });
-            },
-            onReject: () => {
-              this.doubleBookingDeclinedKey = key;
-              if (options.mode === 'auto') {
-                this.setAutoSaveStatus('conflict');
-              }
-              this.flushPendingSave();
-            }
-          });
+        if (token !== this.shiftConflictProbeToken) {
           return;
         }
-
-        this.doubleBookingDeclinedKey = null;
-        this.executeSaveRequests(
-          forceDoubleBooking
-            ? payloads.map((p) => ({ ...p, allowDoubleBooking: true }))
-            : payloads,
-          options
-        );
+        this.duplicateShiftCheckActive = false;
+        this.applyDuplicateShiftDecision(payloads, conflictFlags, options);
       },
       error: () => {
+        if (token !== this.shiftConflictProbeToken) {
+          return;
+        }
+        this.duplicateShiftCheckActive = false;
         this.releaseSaveGate();
+        if (options.leaveOnProbeError) {
+          this.pendingAutoSave = false;
+          this.pendingManualSave = null;
+          options.afterSettled?.();
+          return;
+        }
         if (options.mode === 'auto') {
           this.setAutoSaveStatus('error');
         }
@@ -3916,10 +3898,130 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     });
   }
 
+  private applyDuplicateShiftDecision(
+    payloads: OrderCreateUpdateDto[],
+    conflictFlags: boolean[],
+    options: SaveOptions
+  ): void {
+    const decision = this.shiftConfirmation.decide({
+      orderId: this.editingId(),
+      payloads,
+      conflictFlags,
+      repromptIfDeclined: options.repromptIfDeclined === true || options.mode === 'manual'
+    });
+
+    if (decision.action === 'prompt') {
+      // Unload cannot host a modal — abort rather than silently force-saving.
+      if (this.documentUnloading) {
+        this.releaseSaveGate();
+        this.setAutoSaveStatus('conflict');
+        this.flushPendingSave();
+        return;
+      }
+
+      const prompted = decision.prompted;
+      this.promptDuplicateShiftConfirm({
+        onAccept: () => {
+          const orderId = this.editingId();
+          for (const item of prompted) {
+            this.shiftConfirmation.accept(orderId, item.bookingIndex, item.signature);
+          }
+          const latest = this.toPayloads();
+          if (latest.length === 0) {
+            this.releaseSaveGate();
+            this.flushPendingSave();
+            return;
+          }
+          const shiftsUnchanged =
+            latest.length === payloads.length &&
+            latest.every(
+              (payload, index) =>
+                shiftSetSignature(payload.shifts) === shiftSetSignature(payloads[index]?.shifts)
+            );
+          if (shiftsUnchanged) {
+            // Field edits during the dialog are included. The accepted shift set is not asked again.
+            this.executeSaveRequests(
+              latest.map((payload, index) => ({
+                ...payload,
+                allowDoubleBooking: conflictFlags[index] === true
+              })),
+              options
+            );
+            return;
+          }
+          // A different shift was selected while the dialog was open — check that shift on its own.
+          this.probeAndResolveDuplicateShift(latest, options);
+        },
+        onReject: () => {
+          const orderId = this.editingId();
+          for (const item of prompted) {
+            this.shiftConfirmation.decline(orderId, item.bookingIndex, item.signature);
+          }
+          this.releaseSaveGate();
+          this.setAutoSaveStatus('conflict');
+          // Cancel does not save and does not leave the form.
+          this.flushPendingSave();
+        }
+      });
+      return;
+    }
+
+    if (decision.action === 'block') {
+      this.releaseSaveGate();
+      this.setAutoSaveStatus('conflict');
+      this.flushPendingSave();
+      return;
+    }
+
+    this.executeSaveRequests(
+      payloads.map((payload, index) => ({
+        ...payload,
+        allowDoubleBooking: decision.allowDoubleBooking[index] === true
+      })),
+      options
+    );
+  }
+
   private releaseSaveGate(): void {
     this.saveInFlight = false;
     this.autoSaveBusy = false;
     this.submitting.set(false);
+  }
+
+  /**
+   * Drop in-session duplicate-shift answers. If a dialog or availability probe is
+   * waiting, invalidate it so a late response cannot save or open another dialog.
+   */
+  private abandonOpenShiftConflictPrompt(): void {
+    const abandon = this.shiftDialogLock.isOpen || this.duplicateShiftCheckActive;
+    this.shiftConfirmation.clear();
+    this.shiftConflictEpoch++;
+    this.shiftConflictProbeToken++;
+    this.shiftDialogLock.release();
+    this.duplicateShiftCheckActive = false;
+    if (abandon) {
+      this.pendingAutoSave = false;
+      this.pendingManualSave = null;
+      this.releaseSaveGate();
+    }
+  }
+
+  /**
+   * A loaded or restored order may already share its original shift with another
+   * active order. Remember only that loaded shift set. A renewed order is a new
+   * order and keeps an empty session.
+   */
+  private rememberLoadedShiftConfirmation(mode: 'edit' | 'renew' | 'draft'): void {
+    this.shiftConfirmation.clear();
+    if (mode === 'renew') {
+      return;
+    }
+    const orderId = this.editingId();
+    if (orderId == null) {
+      return;
+    }
+    const shifts = this.shiftsArray(0).getRawValue() as { orderDate?: string; timeSlot?: TimeSlot }[];
+    this.shiftConfirmation.seedLoadedOrder(orderId, shifts);
   }
 
   /** Runs a save that was queued while another request was in flight. */
@@ -3939,16 +4041,17 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
   /**
    * Confirm allowing another order on a shift that already has an active booking.
-   * Accept proceeds with `allowDoubleBooking`; reject aborts so the user can change the shift.
+   * The save gate stays held until Accept or Reject. Accept records the shift and
+   * continues the save; Reject records the decline and does not write.
    */
   private promptDuplicateShiftConfirm(handlers: {
     onAccept: () => void;
     onReject: () => void;
   }): void {
-    if (this.shiftConflictDialogOpen) {
+    if (!this.shiftDialogLock.tryAcquire()) {
       return;
     }
-    this.shiftConflictDialogOpen = true;
+    const epoch = this.shiftConflictEpoch;
     this.confirmation.confirm({
       header: DUPLICATE_SHIFT_CONFIRM.header,
       message: DUPLICATE_SHIFT_CONFIRM.message,
@@ -3959,11 +4062,17 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       dismissableMask: false,
       closeOnEscape: true,
       accept: () => {
-        this.shiftConflictDialogOpen = false;
+        this.shiftDialogLock.release();
+        if (epoch !== this.shiftConflictEpoch) {
+          return;
+        }
         handlers.onAccept();
       },
       reject: () => {
-        this.shiftConflictDialogOpen = false;
+        this.shiftDialogLock.release();
+        if (epoch !== this.shiftConflictEpoch) {
+          return;
+        }
         handlers.onReject();
       }
     });
@@ -3971,8 +4080,8 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
   private executeSaveRequests(payloads: OrderCreateUpdateDto[], options: SaveOptions): void {
     const isAuto = options.mode === 'auto';
-    // Gate should already be held by performSave; keep flags consistent for direct callers
-    // (e.g. persistThenLeave) that invoke this without going through performSave.
+    // Gate should already be held by performSave; keep flags consistent if a caller
+    // invokes this after the availability decision.
     this.saveInFlight = true;
     if (isAuto) {
       this.autoSaveBusy = true;
@@ -4008,6 +4117,13 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
               this.setAutoSaveStatus('error');
             }
             return;
+          }
+
+          // Bind the temporary new-order answer to the created id before finalize flushes
+          // a queued autosave. Only booking 0 stays on the form after create.
+          const createdPrimary = results[0];
+          if (wasCreate && createdPrimary) {
+            this.shiftConfirmation.reassociateCreatedOrder(0, createdPrimary.id);
           }
 
           const firstPayload = payloads[0]!;
@@ -4387,8 +4503,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     this.institutionConflict.set(null);
     this.setAutoSaveStatus('idle');
     this.lastSavedPayloadKey = null;
-    this.doubleBookingDeclinedKey = null;
-    this.shiftConflictDialogOpen = false;
+    this.abandonOpenShiftConflictPrompt();
     queueMicrotask(() => {
       this.suppressAutoSave = false;
     });
@@ -6447,6 +6562,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     this.institutionConflictTrigger$.next();
     this.setAutoSaveStatus('idle');
     this.lastSavedPayloadKey = null;
+    this.rememberLoadedShiftConfirmation('draft');
     queueMicrotask(() => {
       this.suppressAutoSave = false;
       this.resetScrollForOrderForm();
@@ -6670,6 +6786,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     this.refreshLostEquipmentAlert();
     this.refreshCustomerRiskAlerts();
     this.institutionConflictTrigger$.next();
+    this.rememberLoadedShiftConfirmation(mode);
   }
 
   private parsePositiveInt(value: unknown): number | null {
