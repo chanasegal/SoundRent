@@ -41,5 +41,12 @@ public class OrderLoanedEquipment
     /// </summary>
     public DateTime? ReturnedAt { get; set; }
 
+    /// <summary>
+    /// UTC instant when this quantity-only line was included in a return registration.
+    /// Null means the line was never part of a return check-in (e.g. added after a prior return).
+    /// Serialized lines use <see cref="LoanedEquipmentNote.ReturnInspectedAt"/> per code instead.
+    /// </summary>
+    public DateTime? ReturnInspectedAt { get; set; }
+
     public ICollection<LoanedEquipmentNote> Notes { get; set; } = new List<LoanedEquipmentNote>();
 }

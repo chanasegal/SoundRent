@@ -107,7 +107,9 @@ import { compareNumericCodes, sortNumericCodes } from '../../core/utils/numeric-
 import {
   buildOrderDeleteConfirmMessage,
   issuedQuantity,
-  outstandingQuantity
+  lineWasReturnInspected,
+  outstandingQuantity,
+  serialWasReturnInspected
 } from '../../core/utils/order-active-loans';
 import {
   isQuantityCodeShortage,
@@ -544,13 +546,24 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     if (!order) {
       return false;
     }
+    // Prefer durable return-registration evidence over a bare flag so false-positive
+    // IsReturnProcessed values (empty-accessory auto-saves) do not paint red/green.
     if (order.isReturnProcessed) {
-      return true;
+      const hasEvidence = (order.loanedEquipments ?? []).some(
+        (le) =>
+          (le.returnedQuantity ?? 0) > 0 ||
+          le.returnInspectedAt != null ||
+          (le.notes ?? []).some((n) => n.isReturned === true || n.returnInspectedAt != null)
+      );
+      // After migration/backfill, evidence accompanies real returns. A lone true flag
+      // without evidence is treated as State A (no return registered).
+      return hasEvidence;
     }
     return (order.loanedEquipments ?? []).some(
       (le) =>
         (le.returnedQuantity ?? 0) > 0 ||
-        (le.notes ?? []).some((n) => n.isReturned === true)
+        le.returnInspectedAt != null ||
+        (le.notes ?? []).some((n) => n.isReturned === true || n.returnInspectedAt != null)
     );
   });
   protected readonly title = computed(() =>
@@ -617,6 +630,11 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   protected readonly equipmentListRevision = signal(0);
   /** Coalesces accessory serial availability fetches (cancels stale in-flight requests). */
   private readonly accessoryAvailabilityRefresh$ = new Subject<void>();
+  /**
+   * Bumped on every refresh request so responses from an older excludeOrderId
+   * (or a superseded fetch) cannot overwrite a newer availability map.
+   */
+  private accessoryAvailabilityFetchGeneration = 0;
   /**
    * After an optimistic draft commit (+ / Enter), wait for paint before kicking off
    * availability POSTs and mixer-kit fetches so the row swap feels instant.
@@ -1134,7 +1152,12 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     if (line.inventoryDefinitionId == null || line.inventoryDefinitionId <= 0) {
       return [];
     }
-    return this.resolveSerialOptions(line.inventoryDefinitionId, line.selectedCodes);
+    // Include every code already on this order for the definition so auto-save / kit
+    // merges never treat current-order serials as occupied elsewhere.
+    return this.resolveSerialOptions(
+      line.inventoryDefinitionId,
+      this.orderOwnedSerialCodesForDefinition(line.inventoryDefinitionId, line.selectedCodes)
+    );
   }
 
   protected draftCodesPanelState(
@@ -1194,13 +1217,16 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
         if (selected.some((c) => this.isSameSerialCode(c, match.serialCode))) {
           continue;
         }
-        if (!match.isAvailable) {
-          this.toast.warning(`קוד "${match.serialCode}" כרגע תפוס ואינו זמין`);
+        if (this.isSerialClaimedOnDraftOrRows(lineId, match.serialCode, line.inventoryDefinitionId)) {
+          this.toast.warning(`קוד "${match.serialCode}" כבר נבחר בהשאלה זו`);
           rejected.push(token);
           continue;
         }
-        if (this.isSerialClaimedOnDraftOrRows(lineId, match.serialCode, line.inventoryDefinitionId)) {
-          this.toast.warning(`קוד "${match.serialCode}" כבר נבחר בהשאלה זו`);
+        if (
+          !match.isAvailable &&
+          !this.isSerialOwnedByCurrentOrder(line.inventoryDefinitionId, match.serialCode)
+        ) {
+          this.toast.warning(`קוד "${match.serialCode}" כרגע תפוס ואינו זמין`);
           rejected.push(token);
           continue;
         }
@@ -1675,7 +1701,8 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       query: label,
       inventoryDefinitionId: definitionId,
       quantity: Math.max(1, codes.length),
-      selectedCodes: [],
+      // Reserve codes being committed plus everything already on this order.
+      selectedCodes: [...codes],
       codesQuery: '',
       suggestOpen: false,
       codesOpen: false
@@ -1691,10 +1718,6 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
         this.toast.error(`הקוד "${code}" לא שייך ל"${label}"`);
         return false;
       }
-      if (!match.isAvailable) {
-        this.toast.warning(`הקוד "${code}" אינו זמין כרגע להשאלה`);
-        return false;
-      }
       if (
         this.isSerialClaimedOnDraftOrRows(
           excludeDraftLineId ?? '__validate__',
@@ -1703,6 +1726,10 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
         )
       ) {
         this.toast.warning(`הקוד "${code}" כבר נבחר בהשאלה זו`);
+        return false;
+      }
+      if (!match.isAvailable && !this.isSerialOwnedByCurrentOrder(definitionId, code)) {
+        this.toast.warning(`הקוד "${code}" אינו זמין כרגע להשאלה`);
         return false;
       }
     }
@@ -2085,10 +2112,14 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     codes: string[],
     alreadySelected: string[] = []
   ): { available: string[]; skippedTaken: number } {
-    const selectedKeys = new Set(
-      alreadySelected.map((c) => c.trim().toLowerCase()).filter((c) => c.length > 0)
+    const reserved = this.orderOwnedSerialCodesForDefinition(
+      inventoryDefinitionId,
+      alreadySelected
     );
-    const options = this.serialOptionsForDefinition(inventoryDefinitionId, alreadySelected);
+    const selectedKeys = new Set(
+      reserved.map((c) => c.trim().toLowerCase()).filter((c) => c.length > 0)
+    );
+    const options = this.serialOptionsForDefinition(inventoryDefinitionId, reserved);
     const available: string[] = [];
     let skippedTaken = 0;
     for (const code of codes) {
@@ -2103,7 +2134,11 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       const match = options.find(
         (opt) => opt.serialCode.localeCompare(trimmed, undefined, { sensitivity: 'accent' }) === 0
       );
-      if (match && !match.isAvailable) {
+      if (
+        match &&
+        !match.isAvailable &&
+        !this.isSerialOwnedByCurrentOrder(inventoryDefinitionId, trimmed)
+      ) {
         skippedTaken++;
         continue;
       }
@@ -2257,7 +2292,61 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     }
     const selected = (group.get('selectedCodes')?.value as string[] | null) ?? [];
     const initial = (group.get('initialCodes')?.value as string[] | null) ?? [];
-    return this.resolveSerialOptions(inventoryDefinitionId, [...initial, ...selected]);
+    return this.resolveSerialOptions(
+      inventoryDefinitionId,
+      this.orderOwnedSerialCodesForDefinition(inventoryDefinitionId, [...initial, ...selected])
+    );
+  }
+
+  /** All serial codes already claimed on this order for a catalog definition. */
+  private orderOwnedSerialCodesForDefinition(
+    inventoryDefinitionId: number,
+    extra: string[] = []
+  ): string[] {
+    const owned = new Set<string>();
+    const add = (code: string) => {
+      const trimmed = code.trim();
+      if (trimmed) {
+        owned.add(trimmed);
+      }
+    };
+    for (const code of extra) {
+      add(String(code));
+    }
+    for (let i = 0; i < this.equipmentList.length; i++) {
+      const group = this.getRowGroup(i);
+      const defId = Number(group.get('inventoryDefinitionId')?.value);
+      if (defId !== inventoryDefinitionId) {
+        continue;
+      }
+      for (const code of (group.get('selectedCodes')?.value as string[] | null) ?? []) {
+        add(String(code));
+      }
+      for (const code of (group.get('initialCodes')?.value as string[] | null) ?? []) {
+        add(String(code));
+      }
+    }
+    for (const line of this.accessoryDraftLines()) {
+      if (line.inventoryDefinitionId !== inventoryDefinitionId) {
+        continue;
+      }
+      for (const code of line.selectedCodes) {
+        add(code);
+      }
+    }
+    return [...owned];
+  }
+
+  private isSerialOwnedByCurrentOrder(
+    inventoryDefinitionId: number | null | undefined,
+    code: string
+  ): boolean {
+    if (inventoryDefinitionId == null || inventoryDefinitionId <= 0 || !code.trim()) {
+      return false;
+    }
+    return this.orderOwnedSerialCodesForDefinition(inventoryDefinitionId).some((owned) =>
+      this.isSameSerialCode(owned, code)
+    );
   }
 
   private sortSerialOptions(options: AccessorySerialOptionDto[]): AccessorySerialOptionDto[] {
@@ -2345,7 +2434,10 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
         continue;
       }
 
-      if (!match.isAvailable) {
+      if (
+        !match.isAvailable &&
+        !this.isExistingRowSerialCode(rowIndex, match.serialCode)
+      ) {
         this.toast.warning(`קוד "${match.serialCode}" אינו זמין `);
         continue;
       }
@@ -2457,7 +2549,12 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     if (!this.isAccessorySerialSelected(rowIndex, code)) {
       return false;
     }
-    return !this.isAccessorySerialLocked(rowIndex, code);
+    if (this.isAccessorySerialLocked(rowIndex, code)) {
+      return false;
+    }
+    // Only codes that were part of a return registration show red.
+    // Equipment / codes added after that registration stay uncolored until the next return.
+    return this.isSerialReturnInspectedOnLoadedLine(rowIndex, code);
   }
 
   /** Missing quantity for a loaned row after a return was saved (vs issued, not ordered). */
@@ -2466,11 +2563,49 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       return 0;
     }
     const line = this.findLoadedLoanedLine(rowIndex);
-    if (!line) {
+    if (!line || !lineWasReturnInspected(line)) {
       return 0;
     }
 
     return outstandingQuantity(line);
+  }
+
+  /**
+   * Whether this serial was included in a return check-in on the loaded order line.
+   * New codes added after a return have no inspection stamp and must not appear red.
+   */
+  private isSerialReturnInspectedOnLoadedLine(rowIndex: number, code: string): boolean {
+    const line = this.findLoadedLoanedLine(rowIndex);
+    if (!line) {
+      return false;
+    }
+    if (serialWasReturnInspected(line, code)) {
+      return true;
+    }
+    // Once any inspection stamp exists on the order, require a per-code stamp (strict).
+    if (this.orderHasReturnInspectionStamps()) {
+      return false;
+    }
+    // Legacy fallback (pre-ReturnInspectedAt rows): a line with any return activity
+    // treated all of its then-assigned codes as inspected.
+    const hasLegacyLineReturn =
+      (line.returnedQuantity ?? 0) > 0 ||
+      (line.notes ?? []).some((n) => n.isReturned === true);
+    if (!hasLegacyLineReturn) {
+      return false;
+    }
+    return (line.notes ?? []).some(
+      (n) =>
+        (n.content ?? '').trim().localeCompare(code, undefined, { sensitivity: 'accent' }) === 0
+    );
+  }
+
+  private orderHasReturnInspectionStamps(): boolean {
+    return (this.loadedOrder()?.loanedEquipments ?? []).some(
+      (le) =>
+        le.returnInspectedAt != null ||
+        (le.notes ?? []).some((n) => n.returnInspectedAt != null)
+    );
   }
 
   private findLoadedLoanedLine(rowIndex: number): OrderLoanedEquipmentDto | undefined {
@@ -3406,12 +3541,21 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
   /**
    * True when the code already belongs to this equipment row on the current order
-   * (`initialCodes`) or has a recorded return status (returned / not-returned).
+   * (`initialCodes` / selected) or has a recorded return status (returned / not-returned).
    * Such codes must not be treated as "occupied by another loan".
    */
   private isExistingRowSerialCode(rowIndex: number, code: string): boolean {
-    const initial = (this.getRowGroup(rowIndex).get('initialCodes')?.value as string[] | null) ?? [];
+    const group = this.getRowGroup(rowIndex);
+    const initial = (group.get('initialCodes')?.value as string[] | null) ?? [];
     if (initial.some((c) => this.isSameSerialCode(String(c), code))) {
+      return true;
+    }
+    const selected = (group.get('selectedCodes')?.value as string[] | null) ?? [];
+    if (selected.some((c) => this.isSameSerialCode(String(c), code))) {
+      return true;
+    }
+    const defId = Number(group.get('inventoryDefinitionId')?.value);
+    if (Number.isFinite(defId) && defId > 0 && this.isSerialOwnedByCurrentOrder(defId, code)) {
       return true;
     }
     return (
@@ -3943,19 +4087,105 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     if (wasCreate) {
       this.editingId.set(primary.id);
       this.location.replaceState(`/orders/${primary.id}`);
+      // Re-fetch with the new excludeOrderId so in-flight exclude=null responses cannot
+      // mark this order's own serials as occupied.
+      this.refreshAccessorySerialAvailability();
     }
 
     // Avoid rewriting loadedOrder on every auto-update (keeps return/readonly computeds stable).
+    // Still merge return-registration fields so false State B can clear and new inspection
+    // stamps appear without rebuilding the whole form.
     if (!isAuto || wasCreate || this.loadedOrder() === null) {
       this.loadedOrder.set(primary);
       this.orderCancelled.set(!!primary.isCancelled);
+    } else {
+      this.mergeReturnStateFromSavedOrder(primary);
     }
 
     // Silent line-id merge only (emitEvent: false) — no form reset, no booking collapse.
     this.mergeLoanedLineIdsFromOrder(primary);
+    this.mergeInitialCodesFromFormSelection();
 
     if (!isAuto) {
       this.syncReturnedSerialState(primary);
+    }
+  }
+
+  /**
+   * After auto-update: keep return-registration fields on loadedOrder in sync with the
+   * server without replacing the whole object (avoids focus/CD thrash).
+   */
+  private mergeReturnStateFromSavedOrder(saved: OrderDto): void {
+    const current = this.loadedOrder();
+    if (!current) {
+      this.loadedOrder.set(saved);
+      return;
+    }
+
+    const savedLines = saved.loanedEquipments ?? [];
+    const nextLines = (current.loanedEquipments ?? []).map((line) => {
+      const match =
+        (line.id != null && line.id > 0
+          ? savedLines.find((s) => s.id === line.id)
+          : undefined) ??
+        savedLines.find(
+          (s) =>
+            !s.isCustomItem &&
+            s.inventoryDefinitionId != null &&
+            s.inventoryDefinitionId === line.inventoryDefinitionId
+        ) ??
+        savedLines.find(
+          (s) =>
+            !!s.isCustomItem &&
+            (s.customItemName ?? '').trim() === (line.customItemName ?? '').trim()
+        );
+      if (!match) {
+        return line;
+      }
+      return {
+        ...line,
+        id: match.id ?? line.id,
+        returnedQuantity: match.returnedQuantity,
+        returnedAt: match.returnedAt,
+        returnInspectedAt: match.returnInspectedAt,
+        addedAt: match.addedAt ?? line.addedAt,
+        notes: (match.notes ?? []).map((n) => ({ ...n }))
+      };
+    });
+
+    // Append brand-new server lines not yet mirrored on loadedOrder.
+    for (const savedLine of savedLines) {
+      if (savedLine.id == null || savedLine.id <= 0) {
+        continue;
+      }
+      if (nextLines.some((l) => l.id === savedLine.id)) {
+        continue;
+      }
+      nextLines.push({ ...savedLine, notes: (savedLine.notes ?? []).map((n) => ({ ...n })) });
+    }
+
+    this.loadedOrder.set({
+      ...current,
+      isReturnProcessed: saved.isReturnProcessed,
+      loanedEquipments: nextLines
+    });
+  }
+
+  /** Expand initialCodes to include codes persisted on the row after auto-save. */
+  private mergeInitialCodesFromFormSelection(): void {
+    for (let i = 0; i < this.equipmentList.length; i++) {
+      const group = this.getRowGroup(i);
+      const selected = (group.get('selectedCodes')?.value as string[] | null) ?? [];
+      const initial = (group.get('initialCodes')?.value as string[] | null) ?? [];
+      const merged: string[] = [...initial];
+      for (const code of selected) {
+        if (!merged.some((c) => this.isSameSerialCode(String(c), String(code)))) {
+          merged.push(String(code));
+        }
+      }
+      if (merged.length !== initial.length) {
+        group.get('initialCodes')?.setValue(merged, { emitEvent: false });
+      }
     }
   }
 
@@ -5087,6 +5317,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   }
 
   private refreshAccessorySerialAvailability(): void {
+    // Invalidate in-flight responses immediately (before debounce) so a stale
+    // excludeOrderId=null result cannot overwrite the map after create.
+    this.accessoryAvailabilityFetchGeneration++;
     this.accessoryAvailabilityRefresh$.next();
   }
 
@@ -5104,6 +5337,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
     const dates = this.orderReservationDates();
     const excludeOrderId = this.editingId();
+    const generation = this.accessoryAvailabilityFetchGeneration;
     // Avoid a global loading flash when the cache already covers the form — optimistic
     // commits can keep using catalog/live fallbacks while this refreshes in the background.
     const cache = this.accessoryAvailabilityByDefinitionId();
@@ -5119,6 +5353,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       })
       .pipe(
         map((groups) => {
+          if (generation !== this.accessoryAvailabilityFetchGeneration) {
+            return null;
+          }
           const next = new Map<number, AccessorySerialOptionDto[]>();
           for (const group of groups ?? []) {
             const id = group.inventoryDefinitionId;
@@ -5134,8 +5371,13 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
           }
           return next;
         }),
+        switchMap((next) => (next == null ? EMPTY : of(next))),
         catchError(() => EMPTY),
-        finalize(() => this.accessoryAvailabilityLoading.set(false))
+        finalize(() => {
+          if (generation === this.accessoryAvailabilityFetchGeneration) {
+            this.accessoryAvailabilityLoading.set(false);
+          }
+        })
       );
   }
 

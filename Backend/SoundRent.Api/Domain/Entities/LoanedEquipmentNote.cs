@@ -20,4 +20,10 @@ public class LoanedEquipmentNote
 
     /// <summary>UTC instant when this serial was marked returned; null while still out.</summary>
     public DateTime? ReturnedAt { get; set; }
+
+    /// <summary>
+    /// UTC instant when this serial was included in a return registration (returned or still outstanding).
+    /// Null means the code was never part of a return check-in — e.g. added after a prior return.
+    /// </summary>
+    public DateTime? ReturnInspectedAt { get; set; }
 }

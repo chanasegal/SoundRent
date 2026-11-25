@@ -198,6 +198,7 @@ public class OrderQuickLoansRegressionTests
 
         var line = Assert.Single(order.LoanedEquipments);
         Assert.Equal(0, line.ReturnedQuantity);
+        // No return-registration evidence remains after note-backed qty normalize.
         Assert.False(order.IsReturnProcessed);
     }
 

@@ -113,6 +113,7 @@ public static class OrderMapper
         ExpectedNoteCount = le.ExpectedNoteCount,
         AddedAt = le.AddedAt,
         ReturnedAt = le.ReturnedAt,
+        ReturnInspectedAt = le.ReturnInspectedAt,
         Notes = le.Notes
             .OrderBy(n => n.Ordinal)
             .Select(n => new LoanedEquipmentNoteDto
@@ -121,7 +122,8 @@ public static class OrderMapper
                 Ordinal = n.Ordinal,
                 Content = n.Content,
                 IsReturned = n.IsReturned,
-                ReturnedAt = n.ReturnedAt
+                ReturnedAt = n.ReturnedAt,
+                ReturnInspectedAt = n.ReturnInspectedAt
             })
             .ToList()
     };

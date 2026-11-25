@@ -823,6 +823,9 @@ namespace SoundRent.Api.Infrastructure.Data.Migrations
                     b.Property<DateTime?>("ReturnedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("ReturnInspectedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.HasKey("Id");
 
                     b.HasIndex("OrderLoanedEquipmentId", "Ordinal")
@@ -1178,6 +1181,9 @@ namespace SoundRent.Api.Infrastructure.Data.Migrations
                         .HasColumnType("integer");
 
                     b.Property<DateTime?>("ReturnedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("ReturnInspectedAt")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<int>("ReturnedQuantity")

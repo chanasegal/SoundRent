@@ -7,6 +7,11 @@ export interface LoanedEquipmentNoteDto {
   isReturned?: boolean;
   /** Server-assigned UTC return stamp when this serial was checked in. */
   returnedAt?: string | null;
+  /**
+   * When this serial was included in a return registration (returned or still out).
+   * Null = never inspected (e.g. added after a prior return).
+   */
+  returnInspectedAt?: string | null;
 }
 
 export interface OrderLoanedEquipmentDto {
@@ -23,6 +28,11 @@ export interface OrderLoanedEquipmentDto {
   addedAt?: string | null;
   /** Server-assigned latest quantity-only return stamp. */
   returnedAt?: string | null;
+  /**
+   * When this quantity-only line was included in a return registration.
+   * Null = never inspected (e.g. added after a prior return).
+   */
+  returnInspectedAt?: string | null;
 }
 
 export interface OrderShiftDto {

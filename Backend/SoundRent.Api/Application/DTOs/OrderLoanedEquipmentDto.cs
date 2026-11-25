@@ -32,5 +32,11 @@ public class OrderLoanedEquipmentDto
     /// <summary>Server-assigned latest quantity-only return stamp; ignored on create/update requests.</summary>
     public DateTime? ReturnedAt { get; set; }
 
+    /// <summary>
+    /// Server-assigned: when this quantity-only line was included in a return registration.
+    /// Ignored on create/update requests.
+    /// </summary>
+    public DateTime? ReturnInspectedAt { get; set; }
+
     public List<LoanedEquipmentNoteDto> Notes { get; set; } = new();
 }

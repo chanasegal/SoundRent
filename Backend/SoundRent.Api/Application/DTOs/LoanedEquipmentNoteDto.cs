@@ -16,4 +16,10 @@ public class LoanedEquipmentNoteDto
 
     /// <summary>UTC instant when this serial was marked returned; null while still out.</summary>
     public DateTime? ReturnedAt { get; set; }
+
+    /// <summary>
+    /// When this serial was included in a return registration (returned or still outstanding).
+    /// Null = never inspected — e.g. added after a prior return. Server-owned on create/update.
+    /// </summary>
+    public DateTime? ReturnInspectedAt { get; set; }
 }

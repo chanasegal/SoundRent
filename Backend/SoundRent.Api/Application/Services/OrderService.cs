@@ -200,8 +200,9 @@ public class OrderService : IOrderService
 
         var priorReturns = existing.LoanedEquipments
             .ToDictionary(le => le.Id, le => le.ReturnedQuantity);
+        // Preserve IsReturnProcessed — only RecordReturn / MarkUnreturned / undo paths own it.
+        // Recalculating from "no outstanding lines" falsely marks empty-accessory auto-saves as returned.
         SyncLoanedEquipments(existing, dto.LoanedEquipments, priorReturns);
-        existing.IsReturnProcessed = AreAllLoanedEquipmentsReturnedForReturnState(existing.LoanedEquipments);
 
         try
         {
@@ -665,6 +666,7 @@ public class OrderService : IOrderService
 
             var previousReturnedQty = line.ReturnedQuantity;
             line.ReturnedQuantity = item.QuantityReturned;
+            line.ReturnInspectedAt = stamp;
             if (item.QuantityReturned > previousReturnedQty)
             {
                 line.ReturnedAt = stamp;
@@ -675,7 +677,8 @@ public class OrderService : IOrderService
             }
         }
 
-        existing.IsReturnProcessed = AreAllLoanedEquipmentsReturnedForReturnState(existing.LoanedEquipments);
+        // A return check-in was explicitly registered — never derive this from empty/outstanding lines.
+        existing.IsReturnProcessed = true;
         await _inventoryDefinitions.ReleaseReturnedInventorySerialsAsync(returnedInventorySerials, cancellationToken);
         await _orderRepository.SaveChangesAsync(cancellationToken);
         return OrderMapper.ToDto(existing);
@@ -904,7 +907,7 @@ public class OrderService : IOrderService
             }
         }
 
-        existing.IsReturnProcessed = AreAllLoanedEquipmentsReturnedForReturnState(existing.LoanedEquipments);
+        existing.IsReturnProcessed = HasReturnRegistrationEvidence(existing);
 
         if (reloanInventory.Count > 0)
         {
@@ -1009,7 +1012,7 @@ public class OrderService : IOrderService
             return;
         }
 
-        existing.IsReturnProcessed = AreAllLoanedEquipmentsReturnedForReturnState(existing.LoanedEquipments);
+        existing.IsReturnProcessed = HasReturnRegistrationEvidence(existing);
 
         // Inventory stays InWarehouse — do not re-loan.
         await _orderRepository.SaveChangesAsync(cancellationToken);
@@ -1215,7 +1218,7 @@ public class OrderService : IOrderService
             return;
         }
 
-        existing.IsReturnProcessed = AreAllLoanedEquipmentsReturnedForReturnState(existing.LoanedEquipments);
+        existing.IsReturnProcessed = HasReturnRegistrationEvidence(existing);
         await _orderRepository.SaveChangesAsync(cancellationToken);
     }
 
@@ -1496,9 +1499,14 @@ public class OrderService : IOrderService
         foreach (var note in line.Notes)
         {
             var code = (note.Content ?? string.Empty).Trim();
-            var shouldBeReturned = code.Length > 0
-                && assignedCodes.Contains(code)
-                && returned.Contains(code);
+            var isAssigned = code.Length > 0 && assignedCodes.Contains(code);
+            if (isAssigned)
+            {
+                // Mark every assigned code present at registration time — returned or still out.
+                note.ReturnInspectedAt = stamp;
+            }
+
+            var shouldBeReturned = isAssigned && returned.Contains(code);
             if (shouldBeReturned)
             {
                 if (!note.IsReturned || note.ReturnedAt == null)
@@ -1519,6 +1527,16 @@ public class OrderService : IOrderService
     internal static bool AreAllLoanedEquipmentsReturnedForReturnState(IEnumerable<OrderLoanedEquipment> lines) =>
         !lines.Any(IsLoanedEquipmentActiveForReturnState);
 
+    /// <summary>
+    /// True when a return check-in left durable evidence on the order
+    /// (inspected notes/lines, returned quantities, or returned serials).
+    /// </summary>
+    internal static bool HasReturnRegistrationEvidence(Order order) =>
+        order.LoanedEquipments.Any(line =>
+            line.ReturnInspectedAt != null
+            || line.ReturnedQuantity > 0
+            || (line.Notes ?? []).Any(n => n.IsReturned || n.ReturnInspectedAt != null));
+
     internal static void NormalizeQuickLoanReadModelForReturnState(Order order)
     {
         foreach (var line in order.LoanedEquipments)
@@ -1526,7 +1544,8 @@ public class OrderService : IOrderService
             NormalizeLoanedEquipmentReturnState(line);
         }
 
-        order.IsReturnProcessed = AreAllLoanedEquipmentsReturnedForReturnState(order.LoanedEquipments);
+        // Keep "return was registered" semantics; do not equate with "nothing outstanding".
+        order.IsReturnProcessed = HasReturnRegistrationEvidence(order);
     }
 
     internal static void NormalizeLoanedEquipmentReturnState(OrderLoanedEquipment line)
@@ -1677,6 +1696,7 @@ public class OrderService : IOrderService
             {
                 var returned = line.ReturnedQuantity;
                 var priorLineReturnedAt = line.ReturnedAt;
+                var priorLineReturnInspectedAt = line.ReturnInspectedAt;
                 ApplyLoanedEquipmentScalars(line, dto);
                 ApplyLoanedEquipmentNotesToLine(line, dto);
 
@@ -1686,8 +1706,9 @@ public class OrderService : IOrderService
                 }
 
                 line.ReturnedQuantity = Math.Min(returned, line.Quantity);
-                // Keep the quantity-only return stamp across edits (DTO does not own it).
+                // Keep quantity-only return / inspection stamps across edits (DTO does not own them).
                 line.ReturnedAt = line.ReturnedQuantity > 0 ? priorLineReturnedAt : null;
+                line.ReturnInspectedAt = priorLineReturnInspectedAt;
                 matched.Add(line);
                 continue;
             }
@@ -1734,6 +1755,16 @@ public class OrderService : IOrderService
         var replacementNotes = BuildLoanedEquipmentNotes(dto);
         var desiredOrdinals = replacementNotes.Select(n => n.Ordinal).ToHashSet();
 
+        // Preserve return/inspection state by serial code so auto-save / reorder cannot wipe it.
+        var priorByCode = (line.Notes ?? [])
+            .Select(n => (Code: (n.Content ?? string.Empty).Trim(), Note: n))
+            .Where(x => x.Code.Length > 0)
+            .GroupBy(x => x.Code, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => g.First().Note,
+                StringComparer.OrdinalIgnoreCase);
+
         foreach (var stale in line.Notes.Where(n => !desiredOrdinals.Contains(n.Ordinal)).ToList())
         {
             line.Notes.Remove(stale);
@@ -1742,12 +1773,33 @@ public class OrderService : IOrderService
         var existingByOrdinal = line.Notes.ToDictionary(n => n.Ordinal);
         foreach (var note in replacementNotes)
         {
+            var code = (note.Content ?? string.Empty).Trim();
+            priorByCode.TryGetValue(code, out var prior);
+
             if (existingByOrdinal.TryGetValue(note.Ordinal, out var existing))
             {
                 existing.Content = note.Content;
-                existing.IsReturned = note.IsReturned;
-                existing.ReturnedAt = note.ReturnedAt;
+                if (prior is not null)
+                {
+                    existing.IsReturned = prior.IsReturned;
+                    existing.ReturnedAt = prior.ReturnedAt;
+                    existing.ReturnInspectedAt = prior.ReturnInspectedAt;
+                }
+                else
+                {
+                    existing.IsReturned = false;
+                    existing.ReturnedAt = null;
+                    existing.ReturnInspectedAt = null;
+                }
+
                 continue;
+            }
+
+            if (prior is not null)
+            {
+                note.IsReturned = prior.IsReturned;
+                note.ReturnedAt = prior.ReturnedAt;
+                note.ReturnInspectedAt = prior.ReturnInspectedAt;
             }
 
             line.Notes.Add(note);
@@ -1770,12 +1822,14 @@ public class OrderService : IOrderService
         for (var i = 0; i < expected; i++)
         {
             byOrdinal.TryGetValue(i, out var noteDto);
+            // New note slots start uninspected; return APIs stamp ReturnInspectedAt / IsReturned.
             notes.Add(new LoanedEquipmentNote
             {
                 Ordinal = i,
                 Content = string.IsNullOrWhiteSpace(noteDto?.Content) ? null : noteDto.Content.Trim(),
-                IsReturned = noteDto?.IsReturned ?? false,
-                ReturnedAt = noteDto?.IsReturned == true ? noteDto.ReturnedAt : null
+                IsReturned = false,
+                ReturnedAt = null,
+                ReturnInspectedAt = null
             });
         }
 

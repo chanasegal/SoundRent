@@ -62,7 +62,11 @@ public class Order
     /// <summary>UTC timestamp when <see cref="IsDeleted"/> was set.</summary>
     public DateTime? DeletedAt { get; set; }
 
-    /// <summary>True after warehouse staff saved a return check-in for this order.</summary>
+    /// <summary>
+    /// True after warehouse staff saved a return check-in for this order.
+    /// Not derived from "no outstanding lines" — empty accessory lists and
+    /// ordinary create/update must not set this.
+    /// </summary>
     public bool IsReturnProcessed { get; set; }
 
     /// <summary>Cash-deposit ledger rows issued against this order (status is independent of order lifecycle).</summary>

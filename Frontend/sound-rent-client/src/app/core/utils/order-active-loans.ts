@@ -70,7 +70,8 @@ export function orderHasActiveLoans(order: OrderDto | null | undefined): boolean
 
 /**
  * True when any return was logged for this order (full or partial) —
- * either the order is marked return-processed, or a line has returnedQuantity / returned notes.
+ * either the order is marked return-processed, or a line has return evidence
+ * (returned quantity, returned notes, or return-inspection stamps).
  */
 export function orderHasRecordedReturns(order: OrderDto | null | undefined): boolean {
   if (!order) {
@@ -82,8 +83,43 @@ export function orderHasRecordedReturns(order: OrderDto | null | undefined): boo
   return (order.loanedEquipments ?? []).some(
     (le) =>
       (le.returnedQuantity ?? 0) > 0 ||
-      (le.notes ?? []).some((n) => n.isReturned === true)
+      le.returnInspectedAt != null ||
+      (le.notes ?? []).some((n) => n.isReturned === true || n.returnInspectedAt != null)
   );
+}
+
+/** True when this serial was part of a return registration (returned or still outstanding). */
+export function serialWasReturnInspected(
+  line: Pick<OrderLoanedEquipmentDto, 'notes'> | null | undefined,
+  code: string
+): boolean {
+  if (!line || !code.trim()) {
+    return false;
+  }
+  return (line.notes ?? []).some(
+    (n) =>
+      n.returnInspectedAt != null &&
+      (n.content ?? '').trim().localeCompare(code, undefined, { sensitivity: 'accent' }) === 0
+  );
+}
+
+/**
+ * True when a quantity-only (or whole) line was included in a return registration.
+ * Serialized lines rely on per-note {@link serialWasReturnInspected} instead.
+ */
+export function lineWasReturnInspected(
+  line: Pick<OrderLoanedEquipmentDto, 'returnInspectedAt' | 'notes' | 'returnedQuantity'> | null | undefined
+): boolean {
+  if (!line) {
+    return false;
+  }
+  if (line.returnInspectedAt != null) {
+    return true;
+  }
+  if ((line.returnedQuantity ?? 0) > 0) {
+    return true;
+  }
+  return (line.notes ?? []).some((n) => n.returnInspectedAt != null || n.isReturned === true);
 }
 
 /**
