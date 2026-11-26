@@ -132,6 +132,7 @@ import {
   ShiftConflictDialogLock,
   shiftSetSignature
 } from './duplicate-shift-confirmation';
+import { orderPayloadDirtyKey } from './order-payload-dirty-key';
 
 /** Subtle footer/header feedback for background order persistence. */
 type AutoSaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'conflict';
@@ -3506,7 +3507,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   }
 
   private payloadKey(payloads: OrderCreateUpdateDto[]): string {
-    return JSON.stringify(payloads);
+    return orderPayloadDirtyKey(payloads);
   }
 
   private setAutoSaveStatus(status: AutoSaveStatus): void {
