@@ -366,7 +366,19 @@
       #gridScroll
       class="weekly-grid-scroll"
       [class.client-search-filtering]="clientSearchMatchIds().size > 0"
+      (scroll)="onBoardScroll()"
     >
+      <div
+        #loadPreviousSentinel
+        class="infinite-scroll-sentinel"
+        [attr.aria-busy]="loadingPreviousWeeks()"
+      >
+        @if (loadingPreviousWeeks()) {
+          <span class="infinite-scroll-loading">טוען שבועות קודמים…</span>
+        } @else {
+          <span class="infinite-scroll-hint">גלול לשבועות קודמים</span>
+        }
+      </div>
       <table class="weekly-grid border-collapse text-sm">
         <thead>
           <tr #equipmentHeaderRow class="equipment-header-row bg-[#002244] text-white">
@@ -438,7 +450,11 @@
             @for (row of week.rows; track row.date.getTime()) {
             <!-- Morning row -->
             @if (row.morning) {
-              <tr class="border-b border-slate-200" [class.bg-sky-50/40]="row.isShabbat">
+              <tr
+                class="border-b border-slate-200"
+                [class.bg-sky-50/40]="row.isShabbat"
+                [attr.data-board-date]="row.iso"
+              >
                 <th
                   class="weekly-grid-axis sticky right-0 z-20 border-l border-slate-200 bg-white p-2 text-right align-middle shadow-[-4px_0_8px_rgba(15,23,42,0.06)]"
                   [class.bg-sky-50]="row.isShabbat"
@@ -560,7 +576,11 @@
 
             <!-- Evening row -->
             @if (row.evening) {
-              <tr class="border-b border-slate-200" [class.bg-sky-50/40]="row.isShabbat">
+              <tr
+                class="border-b border-slate-200"
+                [class.bg-sky-50/40]="row.isShabbat"
+                [attr.data-board-date]="row.morning ? null : row.iso"
+              >
                 @if (!row.morning) {
                   <!-- Saturday-only row needs its own day header -->
                   <th
@@ -757,8 +777,6 @@
       >
         @if (loadingMoreWeeks()) {
           <span class="infinite-scroll-loading">טוען שבועות נוספים…</span>
-        } @else if (weeksCount() >= maxWeeksLoaded) {
-          <span class="infinite-scroll-end">הגעת לסוף הטווח הנטען</span>
         } @else {
           <span class="infinite-scroll-hint">גלול להמשך שבועות</span>
         }

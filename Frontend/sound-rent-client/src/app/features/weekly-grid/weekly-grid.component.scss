@@ -224,6 +224,8 @@
   --wg-days-header-h: 3.25rem;
   max-height: calc(100vh - 9rem);
   overflow: auto;
+  /* Prepended weeks adjust scrollTop explicitly; don't let the browser anchor as well. */
+  overflow-anchor: none;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   /* Allow browser pinch-zoom (including below 100%) while keeping pan scroll */

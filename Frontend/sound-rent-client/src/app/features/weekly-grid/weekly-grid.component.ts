@@ -8,6 +8,8 @@ import {
   effect,
   ElementRef,
   inject,
+  Injector,
+  runInInjectionContext,
   signal,
   untracked,
   viewChild,
@@ -75,6 +77,20 @@ import { IntegerOnlyDirective } from '../../shared/directives/integer-only.direc
 import { IsraeliPhoneInputDirective } from '../../shared/directives/israeli-phone-input.directive';
 import { TouchTooltipComponent } from '../../shared/components/touch-tooltip.component';
 import { ClickOutsideDirective } from '../../shared/directives/click-outside.directive';
+import {
+  addLocalDays,
+  INITIAL_WEEKS_FORWARD,
+  nextWeekStart,
+  previousWeekStart,
+  resolveBoardFocusDate,
+  scrollTopAfterPrepend,
+  startOfLocalDay,
+  startOfWeekSunday,
+  toLocalIsoDate,
+  windowEnd,
+  windowStart,
+  type WeekWindow
+} from './weekly-grid-date-window';
 
 interface WeeklyGridColumnDef {
   id: string;
@@ -122,6 +138,7 @@ interface GridSlotSegment {
 
 interface GridRow {
   date: Date;
+  iso: string;
   dayLabel: string;
   hebrewDate: string;
   gregorian: string;
@@ -157,8 +174,7 @@ const DAY_NAMES_HE = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמ�
 const DAY_NAMES_SHORT_HE = ['א׳', 'ב׳', 'ג׳', 'ד׳', 'ה׳', 'ו׳', 'ש׳'];
 const EMPTY_ORDER_ID_SET: ReadonlySet<number> = new Set();
 const SAME_DAY_NAME_DUPLICATE_TOOLTIP = 'שים לב! יש עוד הזמנה על שם זהה היום';
-const INITIAL_WEEKS_LOADED = 2;
-const MAX_WEEKS_LOADED = 20;
+const INITIAL_WEEKS_LOADED = INITIAL_WEEKS_FORWARD;
 const GREGORIAN_MONTH_OPTIONS = [
   { value: 0, label: 'ינואר' },
   { value: 1, label: 'פברואר' },
@@ -197,6 +213,8 @@ const LEAP_HEBREW_MONTH_OPTIONS = [
 
 interface DashboardDateFilterState {
   weekStart: Date;
+  /** Local day pinned to the top of the visible board on open. */
+  focusDate: Date;
   gregorianMonth: number;
   gregorianYear: number;
   hebrewMonth: number;
@@ -277,32 +295,28 @@ function formatClientSearchDepositLabel(order: OrderDto): string {
   return head || notes;
 }
 
-function toLocalIsoDate(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
 function createInitialDashboardDateState(): DashboardDateFilterState {
   const hebrewSvc = inject(HebrewDateService);
   const route = inject(ActivatedRoute);
   const calendarView = inject(CalendarViewStateService);
   // Prefer URL (?date=), then remembered board date, then today.
+  // The focus day stays on the local calendar date. A remembered Sunday of the
+  // current week is the old week-start anchor, so the board opens on today.
   const raw =
     route.snapshot.queryParamMap.get('date')?.trim() ||
     calendarView.selectedDateIso() ||
     null;
   const anchor = raw ? hebrewSvc.parseIso(raw) ?? new Date() : new Date();
-  const weekStart = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate());
-  weekStart.setDate(weekStart.getDate() - weekStart.getDay());
-  const monthAnchor = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+  const focusDate = resolveBoardFocusDate(anchor, new Date());
+  const weekStart = startOfWeekSunday(focusDate);
+  const monthAnchor = new Date(focusDate.getFullYear(), focusDate.getMonth(), 1);
   const hebrew = hebrewSvc.toHebrewParts(monthAnchor);
-  calendarView.setSelectedDate(toLocalIsoDate(anchor));
+  calendarView.setSelectedDate(toLocalIsoDate(focusDate));
   return {
     weekStart,
-    gregorianMonth: anchor.getMonth(),
-    gregorianYear: anchor.getFullYear(),
+    focusDate,
+    gregorianMonth: focusDate.getMonth(),
+    gregorianYear: focusDate.getFullYear(),
     hebrewMonth: hebrew.month,
     hebrewYear: hebrew.year
   };
@@ -343,13 +357,32 @@ export class WeeklyGridComponent {
   private readonly fb = inject(FormBuilder);
   private readonly destroyRef = inject(DestroyRef);
   private readonly scheduleHub = inject(ScheduleHubService);
+  private readonly injector = inject(Injector);
 
   private static readonly CUSTOMER_SUGGEST_LIMIT = 8;
   private static readonly SCHEDULE_HUB_DEBOUNCE_MS = 300;
 
   private weekLoadSub: Subscription | null = null;
   private appendLoadSub: Subscription | null = null;
+  private prependLoadSub: Subscription | null = null;
   private weekLoadInFlightKey = '';
+  /** In-flight past/future page, so a sentinel cannot request the same week twice. */
+  private pastExtensionKey = '';
+  private futureExtensionKey = '';
+  /** Set only for the initial open and explicit date navigation. Never while scrolling. */
+  private pendingScrollDate: Date | null = this.initialDateState.focusDate;
+  private autoPositionTarget: Date | null = this.initialDateState.focusDate;
+  private positionGeneration = 0;
+  private autoPositionActive = false;
+  /** True until the week request for this positioning pass has been applied, unless the user scrolls. */
+  private awaitingLoadAlign = true;
+  private userInterruptedAutoPosition = false;
+  /** Blocks edge loading until the navigation scroll has been applied. */
+  private initialPositionPending = true;
+  /** True while prepended rows have not yet been compensated in scrollTop. */
+  private prependScrollFixPending = false;
+  private suppressScrollHandling = false;
+  private lastScrollTop = 0;
   private hubRefreshSub: Subscription | null = null;
   private hubClientSearchSub: Subscription | null = null;
   private hubClientSearchRiskSub: Subscription | null = null;
@@ -358,6 +391,7 @@ export class WeeklyGridComponent {
   private destroyed = false;
   private weekIntersectionObserver: IntersectionObserver | null = null;
   private loadMoreObserver: IntersectionObserver | null = null;
+  private loadPreviousObserver: IntersectionObserver | null = null;
   private headerResizeObserver: ResizeObserver | null = null;
   private syncingUrlFromScroll = false;
 
@@ -366,8 +400,8 @@ export class WeeklyGridComponent {
   private readonly daysHeaderRow = viewChild<ElementRef<HTMLTableRowElement>>('daysHeaderRow');
   private readonly weekMarkers = viewChildren<ElementRef<HTMLElement>>('weekMarker');
   private readonly loadMoreSentinel = viewChild<ElementRef<HTMLElement>>('loadMoreSentinel');
+  private readonly loadPreviousSentinel = viewChild<ElementRef<HTMLElement>>('loadPreviousSentinel');
 
-  protected readonly maxWeeksLoaded = MAX_WEEKS_LOADED;
   protected readonly equipmentLabels = EQUIPMENT_TYPE_LABELS;
   protected readonly timeSlotLabels = TIME_SLOT_LABELS;
   protected readonly israeliPhoneInvalidMessage = ISRAELI_PHONE_INVALID_MESSAGE;
@@ -396,9 +430,11 @@ export class WeeklyGridComponent {
 
   protected readonly gridDataColumnCount = computed(() => this.gridColumns().length);
 
-  /** First (anchor) week currently loaded in the continuous board. */
+  /** Sunday of the week the user navigated to. Past weeks sit before it; future weeks after it. */
   protected readonly weekStart = signal<Date>(this.initialDateState.weekStart);
-  /** How many consecutive weeks are loaded from `weekStart`. */
+  /** Whole weeks loaded strictly before `weekStart`. */
+  private readonly weeksBefore = signal(0);
+  /** How many consecutive weeks are loaded from `weekStart`, including that week. */
   protected readonly weeksCount = signal(INITIAL_WEEKS_LOADED);
   /** Week currently most visible while scrolling (drives toolbar + URL). */
   protected readonly activeWeekStart = signal<Date>(this.initialDateState.weekStart);
@@ -411,6 +447,7 @@ export class WeeklyGridComponent {
   protected readonly exportBackupInProgress = signal(false);
   protected readonly dashboardRefreshing = signal(false);
   protected readonly loadingMoreWeeks = signal(false);
+  protected readonly loadingPreviousWeeks = signal(false);
   protected readonly hoveredOrderId = signal<number | null>(null);
   protected readonly orderContextMenu = signal<OrderContextMenuState | null>(null);
   protected readonly urgentNoteDialog = signal<UrgentNoteDialogState | null>(null);
@@ -488,9 +525,9 @@ export class WeeklyGridComponent {
 
   protected readonly weekEnd = computed(() => this.addDays(this.activeWeekStart(), 6));
 
-  protected readonly rangeEnd = computed(() =>
-    this.addDays(this.weekStart(), this.weeksCount() * 7 - 1)
-  );
+  protected readonly rangeStart = computed(() => windowStart(this.currentWindow()));
+
+  protected readonly rangeEnd = computed(() => windowEnd(this.currentWindow()));
 
   protected readonly gregorianRange = computed(() => {
     const fmt = (d: Date) => this.formatDate(d);
@@ -521,8 +558,9 @@ export class WeeklyGridComponent {
   });
 
   protected readonly weeks = computed<WeekBlock[]>(() => {
-    const start = this.weekStart();
-    const count = this.weeksCount();
+    const window = this.currentWindow();
+    const start = windowStart(window);
+    const count = window.weeksBefore + window.weeksForward;
     const blocks: WeekBlock[] = [];
     for (let w = 0; w < count; w++) {
       const weekStart = this.addDays(start, w * 7);
@@ -540,8 +578,8 @@ export class WeeklyGridComponent {
   });
 
   constructor() {
-    // Keep ?date= in the URL so refresh / shared links restore the same week.
-    this.persistViewedDate(this.activeWeekStart(), { replaceUrl: true });
+    // Keep ?date= in the URL so refresh / shared links restore the focused day.
+    this.persistViewedDate(this.initialDateState.focusDate, { replaceUrl: true });
 
     effect(() => {
       const v = this.maintenanceSync.version();
@@ -559,11 +597,17 @@ export class WeeklyGridComponent {
       untracked(() => {
         void systemType;
         this.equipmentSlots.invalidate();
+        this.weeksBefore.set(0);
         this.weeksCount.set(INITIAL_WEEKS_LOADED);
         this.activeWeekStart.set(start);
         const end = this.addDays(start, INITIAL_WEEKS_LOADED * 7 - 1);
+        const scrollTo =
+          this.pendingScrollDate ??
+          (this.autoPositionActive ? this.autoPositionTarget : null) ??
+          start;
+        this.beginAutoPosition(scrollTo);
+        this.pendingScrollDate = null;
         this.loadWeekData(this.toIsoDate(start), this.toIsoDate(end), { replace: true });
-        queueMicrotask(() => this.scrollBoardToTop());
       });
     });
 
@@ -589,14 +633,31 @@ export class WeeklyGridComponent {
       this.destroyed = true;
       this.weekIntersectionObserver?.disconnect();
       this.loadMoreObserver?.disconnect();
+      this.loadPreviousObserver?.disconnect();
       this.headerResizeObserver?.disconnect();
     });
   }
 
   protected refreshDashboard(): void {
-    const start = this.toIsoDate(this.weekStart());
+    const start = this.toIsoDate(this.rangeStart());
     const end = this.toIsoDate(this.rangeEnd());
     this.loadWeekData(start, end, { replace: true });
+  }
+
+  protected onBoardScroll(): void {
+    const el = this.gridScroll()?.nativeElement;
+    if (!el) {
+      return;
+    }
+    const top = el.scrollTop;
+    const vertical = top !== this.lastScrollTop;
+    this.lastScrollTop = top;
+    if (!vertical || this.suppressScrollHandling || this.prependScrollFixPending) {
+      return;
+    }
+    if (this.autoPositionActive) {
+      this.userInterruptedAutoPosition = true;
+    }
   }
 
   protected onGregorianMonthModelChange(value: number): void {
@@ -1561,7 +1622,7 @@ export class WeeklyGridComponent {
   }
 
   private reloadCurrentWeek(): void {
-    this.loadWeekData(this.toIsoDate(this.weekStart()), this.toIsoDate(this.rangeEnd()), {
+    this.loadWeekData(this.toIsoDate(this.rangeStart()), this.toIsoDate(this.rangeEnd()), {
       replace: true
     });
   }
@@ -1577,7 +1638,7 @@ export class WeeklyGridComponent {
         this.mergeOrderIntoBoard(order);
         // If a week GET is in flight, keep the pending patch so the replace
         // result can re-apply it and not wipe a save that landed mid-fetch.
-        if (!this.weekLoadInFlightKey && !this.loadingMoreWeeks()) {
+        if (!this.weekLoadInFlightKey && !this.rangeExtensionInFlight()) {
           this.ordersSync.clearPendingBoardOrder(order.id);
         }
         this.refreshClientSearchInBackground();
@@ -1616,7 +1677,7 @@ export class WeeklyGridComponent {
     if (order.systemType != null && order.systemType !== currentSystem) {
       return false;
     }
-    const start = this.toIsoDate(this.weekStart());
+    const start = this.toIsoDate(this.rangeStart());
     const end = this.toIsoDate(this.rangeEnd());
     return (order.shifts ?? []).some((s) => s.orderDate >= start && s.orderDate <= end);
   }
@@ -1636,7 +1697,19 @@ export class WeeklyGridComponent {
   }
 
   private loadedRangeKey(): string {
-    return `${this.toIsoDate(this.weekStart())}|${this.weeksCount()}|${this.systemContext.currentSystemType()}`;
+    return `${this.toIsoDate(this.rangeStart())}|${this.toIsoDate(this.rangeEnd())}|${this.weeksBefore()}|${this.weeksCount()}|${this.systemContext.currentSystemType()}`;
+  }
+
+  private rangeExtensionInFlight(): boolean {
+    return this.loadingMoreWeeks() || this.loadingPreviousWeeks();
+  }
+
+  private currentWindow(): WeekWindow {
+    return {
+      anchorWeekStart: this.weekStart(),
+      weeksBefore: this.weeksBefore(),
+      weeksForward: this.weeksCount()
+    };
   }
 
   /**
@@ -1644,14 +1717,14 @@ export class WeeklyGridComponent {
    * current board stays as-is; the next hub signal or reconnect resync retries.
    */
   private refreshLoadedRangeInBackground(): void {
-    if (this.weekLoadInFlightKey || this.loadingMoreWeeks()) {
+    if (this.weekLoadInFlightKey || this.rangeExtensionInFlight()) {
       this.hubRefreshQueued = true;
       return;
     }
     this.hubRefreshQueued = false;
 
     const rangeKey = this.loadedRangeKey();
-    const start = this.toIsoDate(this.weekStart());
+    const start = this.toIsoDate(this.rangeStart());
     const end = this.toIsoDate(this.rangeEnd());
 
     this.hubRefreshSub?.unsubscribe();
@@ -1663,7 +1736,7 @@ export class WeeklyGridComponent {
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: ({ orders, waitlist, blockedDates }) => {
-          if (rangeKey !== this.loadedRangeKey() || this.weekLoadInFlightKey || this.loadingMoreWeeks()) {
+          if (rangeKey !== this.loadedRangeKey() || this.weekLoadInFlightKey || this.rangeExtensionInFlight()) {
             // The board scrolled / appended while fetching, so this snapshot no longer covers it.
             this.hubRefreshQueued = true;
             this.flushQueuedHubRefresh();
@@ -1681,7 +1754,7 @@ export class WeeklyGridComponent {
     if (this.destroyed) {
       return;
     }
-    if (this.hubRefreshQueued && !this.weekLoadInFlightKey && !this.loadingMoreWeeks()) {
+    if (this.hubRefreshQueued && !this.weekLoadInFlightKey && !this.rangeExtensionInFlight()) {
       this.refreshLoadedRangeInBackground();
     }
   }
@@ -1713,12 +1786,13 @@ export class WeeklyGridComponent {
     const key = `${start}|${end}|${options.replace ? 'r' : 'm'}|${this.systemContext.currentSystemType()}`;
 
     this.weekLoadSub?.unsubscribe();
+    this.weekLoadInFlightKey = key;
     if (options.replace) {
       // A full replace load is at least as fresh as any pending background refresh.
       this.hubRefreshSub?.unsubscribe();
       this.hubRefreshQueued = false;
+      this.cancelRangeExtension();
     }
-    this.weekLoadInFlightKey = key;
     this.equipmentSlots.load({ force: true }).subscribe();
 
     this.dashboardRefreshing.set(true);
@@ -1749,49 +1823,127 @@ export class WeeklyGridComponent {
           // Re-apply same-tab saves that may have landed while this GET was in flight.
           this.applyPendingBoardOrders();
           this.flushQueuedHubRefresh();
+          if (options.replace) {
+            this.onWeekLoadSettled();
+          }
         },
         error: () => {
           if (this.weekLoadInFlightKey === key) {
             this.weekLoadInFlightKey = '';
             this.flushQueuedHubRefresh();
+            if (options.replace) {
+              this.onWeekLoadSettled();
+            }
           }
         }
       });
   }
 
-  private appendNextWeeks(): void {
-    if (this.loadingMoreWeeks() || this.weeksCount() >= MAX_WEEKS_LOADED) {
+  private cancelRangeExtension(): void {
+    this.prependLoadSub?.unsubscribe();
+    this.appendLoadSub?.unsubscribe();
+    this.prependLoadSub = null;
+    this.appendLoadSub = null;
+    this.loadingPreviousWeeks.set(false);
+    this.loadingMoreWeeks.set(false);
+    this.pastExtensionKey = '';
+    this.futureExtensionKey = '';
+    this.prependScrollFixPending = false;
+  }
+
+  private extendLoadedRange(direction: 'past' | 'future'): void {
+    if (this.destroyed || this.initialPositionPending || this.weekLoadInFlightKey) {
+      return;
+    }
+    if (direction === 'past' ? this.loadingPreviousWeeks() : this.loadingMoreWeeks()) {
       return;
     }
 
-    const nextWeekStart = this.addDays(this.weekStart(), this.weeksCount() * 7);
-    const nextWeekEnd = this.addDays(nextWeekStart, 6);
-    const start = this.toIsoDate(nextWeekStart);
-    const end = this.toIsoDate(nextWeekEnd);
+    const window = this.currentWindow();
+    const anchorIso = this.toIsoDate(window.anchorWeekStart);
+    const weeksBefore = window.weeksBefore;
+    const weeksForward = window.weeksForward;
+    const weekStart = direction === 'past' ? previousWeekStart(window) : nextWeekStart(window);
+    const weekEnd = this.addDays(weekStart, 6);
+    const start = this.toIsoDate(weekStart);
+    const end = this.toIsoDate(weekEnd);
+    const requestKey = start;
+    const activeKey = direction === 'past' ? this.pastExtensionKey : this.futureExtensionKey;
+    if (activeKey === requestKey) {
+      return;
+    }
 
-    this.loadingMoreWeeks.set(true);
-    this.appendLoadSub?.unsubscribe();
-    this.appendLoadSub = forkJoin({
+    const previousSub = direction === 'past' ? this.prependLoadSub : this.appendLoadSub;
+    if (direction === 'past') {
+      this.pastExtensionKey = requestKey;
+      this.loadingPreviousWeeks.set(true);
+    } else {
+      this.futureExtensionKey = requestKey;
+      this.loadingMoreWeeks.set(true);
+    }
+    previousSub?.unsubscribe();
+
+    const generation = this.positionGeneration;
+    const sub = forkJoin({
       orders: this.data.getWeeklyOrders(start, end),
       waitlist: this.data.getWeeklyWaitlist(start, end),
       blockedDates: this.data.getBlockedDates(start, end)
     })
       .pipe(
         finalize(() => {
-          this.loadingMoreWeeks.set(false);
+          if (direction === 'past') {
+            if (this.pastExtensionKey === requestKey) {
+              this.pastExtensionKey = '';
+              this.loadingPreviousWeeks.set(false);
+            }
+          } else if (this.futureExtensionKey === requestKey) {
+            this.futureExtensionKey = '';
+            this.loadingMoreWeeks.set(false);
+          }
           this.flushQueuedHubRefresh();
         }),
         takeUntilDestroyed(this.destroyRef)
       )
       .subscribe({
         next: ({ orders, waitlist, blockedDates }) => {
+          if (this.toIsoDate(this.weekStart()) !== anchorIso) {
+            return;
+          }
+          if (direction === 'past' && this.weeksBefore() !== weeksBefore) {
+            return;
+          }
+          if (direction === 'future' && this.weeksCount() !== weeksForward) {
+            return;
+          }
+          const el = this.gridScroll()?.nativeElement ?? null;
+          const prevHeight = el?.scrollHeight ?? 0;
+          const prevTop = el?.scrollTop ?? 0;
+          const marker = el?.querySelector<HTMLElement>('[data-week-start]') ?? null;
+          const markerIso = marker?.getAttribute('data-week-start') ?? '';
+          const markerTop = marker?.getBoundingClientRect().top ?? 0;
           this.orders.update((prev) => this.mergeById(prev, orders));
           this.waitlistEntries.update((prev) => this.mergeById(prev, waitlist));
           this.blockedDates.update((prev) => this.mergeBlockedDates(prev, blockedDates));
-          this.weeksCount.update((count) => Math.min(MAX_WEEKS_LOADED, count + 1));
+          if (direction === 'past') {
+            this.prependScrollFixPending = true;
+            this.weeksBefore.update((count) => count + 1);
+            if (el) {
+              this.preserveScrollAfterPrepend(el, prevHeight, prevTop, markerIso, markerTop, generation);
+            } else {
+              this.prependScrollFixPending = false;
+            }
+          } else {
+            this.weeksCount.update((count) => count + 1);
+          }
           this.applyPendingBoardOrders();
         }
       });
+
+    if (direction === 'past') {
+      this.prependLoadSub = sub;
+    } else {
+      this.appendLoadSub = sub;
+    }
   }
 
   private mergeById<T extends { id: number }>(prev: T[], incoming: T[]): T[] {
@@ -1823,11 +1975,18 @@ export class WeeklyGridComponent {
   }
 
   private navigateToDate(date: Date): void {
-    const weekStart = this.startOfWeek(date);
-    this.weekStart.set(weekStart);
+    const focus = this.startOfDay(date);
+    const weekStart = this.startOfWeek(focus);
+    this.syncFiltersFromDate(focus);
+    this.persistViewedDate(focus);
+    this.pendingScrollDate = focus;
     this.activeWeekStart.set(weekStart);
-    this.syncFiltersFromDate(date);
-    this.persistViewedDate(date);
+    if (this.toIsoDate(weekStart) === this.toIsoDate(this.weekStart())) {
+      this.beginAutoPosition(focus);
+      this.pendingScrollDate = null;
+      return;
+    }
+    this.weekStart.set(weekStart);
   }
 
   /** Persist viewed date in shared state and `?date=` so leaving the board does not reset to today. */
@@ -1852,7 +2011,7 @@ export class WeeklyGridComponent {
   }
 
   private setActiveWeekFromScroll(weekStartIso: string): void {
-    if (this.syncingUrlFromScroll) {
+    if (this.syncingUrlFromScroll || this.prependScrollFixPending || this.suppressScrollHandling) {
       return;
     }
     const parsed = this.hebrew.parseIso(weekStartIso);
@@ -1872,6 +2031,7 @@ export class WeeklyGridComponent {
 
   private setupScrollObservers(): void {
     this.setupWeekIntersectionObserver();
+    this.setupLoadPreviousObserver();
     this.setupLoadMoreObserver();
   }
 
@@ -1923,7 +2083,7 @@ export class WeeklyGridComponent {
     this.loadMoreObserver = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          this.appendNextWeeks();
+          this.extendLoadedRange('future');
         }
       },
       {
@@ -1933,6 +2093,29 @@ export class WeeklyGridComponent {
       }
     );
     this.loadMoreObserver.observe(sentinel);
+  }
+
+  private setupLoadPreviousObserver(): void {
+    const root = this.gridScroll()?.nativeElement;
+    const sentinel = this.loadPreviousSentinel()?.nativeElement;
+    if (!root || !sentinel) {
+      return;
+    }
+
+    this.loadPreviousObserver?.disconnect();
+    this.loadPreviousObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          this.extendLoadedRange('past');
+        }
+      },
+      {
+        root,
+        rootMargin: '240px 0px 0px 0px',
+        threshold: 0
+      }
+    );
+    this.loadPreviousObserver.observe(sentinel);
   }
 
   private setupStickyHeaderOffsets(): void {
@@ -1957,11 +2140,176 @@ export class WeeklyGridComponent {
     this.headerResizeObserver.observe(daysRow);
   }
 
-  private scrollBoardToTop(): void {
-    const el = this.gridScroll()?.nativeElement;
-    if (el) {
-      el.scrollTop = 0;
+  private rearmEdgeObservers(): void {
+    this.setupLoadPreviousObserver();
+    this.setupLoadMoreObserver();
+  }
+
+  private runAfterDomUpdate(fn: () => void): void {
+    runInInjectionContext(this.injector, () => {
+      afterNextRender(fn);
+    });
+  }
+
+  /**
+   * Pin `date` to the top of the visible board (under the sticky headers).
+   * Repeats for a few frames so layout can settle, then waits for the week
+   * request when one is in flight. A user scroll cancels further correction.
+   */
+  private beginAutoPosition(date: Date): number {
+    const generation = ++this.positionGeneration;
+    const target = this.startOfDay(date);
+    this.autoPositionTarget = target;
+    this.autoPositionActive = true;
+    this.awaitingLoadAlign = true;
+    this.userInterruptedAutoPosition = false;
+    this.initialPositionPending = true;
+    this.pumpAutoPosition(generation, target, 0);
+    return generation;
+  }
+
+  private pumpAutoPosition(generation: number, date: Date, attempt: number): void {
+    this.runAfterDomUpdate(() => {
+      if (generation !== this.positionGeneration || !this.autoPositionActive) {
+        return;
+      }
+      if (this.userInterruptedAutoPosition) {
+        this.finishAutoPosition(generation);
+        return;
+      }
+      this.tryAlignToDate(date);
+      if (attempt >= 3) {
+        if (this.awaitingLoadAlign && this.weekLoadInFlightKey) {
+          return;
+        }
+        this.finishAutoPosition(generation);
+        return;
+      }
+      this.pumpAutoPosition(generation, date, attempt + 1);
+    });
+  }
+
+  /** After a replace load, correct the pinned day once row heights include orders. */
+  private onWeekLoadSettled(): void {
+    if (!this.awaitingLoadAlign && !this.autoPositionActive) {
+      return;
     }
+    const target = this.autoPositionTarget;
+    const generation = this.positionGeneration;
+    if (this.awaitingLoadAlign && target && !this.userInterruptedAutoPosition) {
+      this.completeAutoPositionAfterLoad(target, generation);
+      return;
+    }
+    this.finishAutoPosition(generation);
+  }
+
+  private completeAutoPositionAfterLoad(scrollTo: Date, generation: number): void {
+    this.runAfterDomUpdate(() => {
+      if (generation !== this.positionGeneration) {
+        return;
+      }
+      if (!this.userInterruptedAutoPosition) {
+        this.tryAlignToDate(scrollTo);
+      }
+      this.runAfterDomUpdate(() => {
+        if (generation !== this.positionGeneration) {
+          return;
+        }
+        if (!this.userInterruptedAutoPosition) {
+          this.tryAlignToDate(scrollTo);
+        }
+        this.finishAutoPosition(generation);
+      });
+    });
+  }
+
+  private finishAutoPosition(generation: number): void {
+    if (generation !== this.positionGeneration) {
+      return;
+    }
+    if (!this.autoPositionActive && !this.initialPositionPending) {
+      return;
+    }
+    this.autoPositionActive = false;
+    this.awaitingLoadAlign = false;
+    this.initialPositionPending = false;
+    this.runAfterDomUpdate(() => {
+      if (generation !== this.positionGeneration) {
+        return;
+      }
+      this.rearmEdgeObservers();
+    });
+  }
+
+  private tryAlignToDate(date: Date): boolean {
+    const root = this.gridScroll()?.nativeElement;
+    if (!root) {
+      return false;
+    }
+    const iso = this.toIsoDate(this.startOfDay(date));
+    const row = root.querySelector<HTMLElement>(`[data-board-date="${iso}"]`);
+    if (!row) {
+      return false;
+    }
+    this.setupStickyHeaderOffsets();
+    const sticky = this.stickyHeaderOffset(root);
+    const delta = row.getBoundingClientRect().top - root.getBoundingClientRect().top - sticky;
+    this.lastScrollTop = root.scrollTop;
+    if (Math.abs(delta) < 1) {
+      return true;
+    }
+    this.suppressScrollHandling = true;
+    root.scrollTop += delta;
+    this.lastScrollTop = root.scrollTop;
+    this.runAfterDomUpdate(() => {
+      this.suppressScrollHandling = false;
+    });
+    return true;
+  }
+
+  private stickyHeaderOffset(root: HTMLElement): number {
+    const thead = root.querySelector('thead');
+    if (!thead) {
+      return 0;
+    }
+    return Math.ceil(thead.getBoundingClientRect().height);
+  }
+
+  private preserveScrollAfterPrepend(
+    el: HTMLElement,
+    prevHeight: number,
+    prevTop: number,
+    markerIso: string,
+    markerTop: number,
+    generation: number,
+    attempt = 0
+  ): void {
+    this.runAfterDomUpdate(() => {
+      if (generation !== this.positionGeneration) {
+        this.prependScrollFixPending = false;
+        return;
+      }
+      const marker = markerIso
+        ? el.querySelector<HTMLElement>(`[data-week-start="${markerIso}"]`)
+        : null;
+      const markerDelta = marker ? marker.getBoundingClientRect().top - markerTop : 0;
+      const heightDelta = el.scrollHeight - prevHeight;
+      if (markerDelta <= 0 && heightDelta <= 0 && attempt < 2) {
+        this.preserveScrollAfterPrepend(el, prevHeight, prevTop, markerIso, markerTop, generation, attempt + 1);
+        return;
+      }
+      this.suppressScrollHandling = true;
+      if (marker && markerDelta > 0) {
+        el.scrollTop += markerDelta;
+      } else {
+        el.scrollTop = scrollTopAfterPrepend(prevTop, prevHeight, el.scrollHeight);
+      }
+      this.lastScrollTop = el.scrollTop;
+      this.prependScrollFixPending = false;
+      this.runAfterDomUpdate(() => {
+        this.suppressScrollHandling = false;
+      });
+    });
   }
 
   private syncFiltersFromDate(date: Date): void {
@@ -1993,11 +2341,7 @@ export class WeeklyGridComponent {
       this.toast.error('שנה לועזית לא תקינה');
       return;
     }
-    this.syncFiltersFromGregorianMonthYear(gregorianYear, gregorianMonth);
-    const weekStart = this.startOfWeek(target);
-    this.weekStart.set(weekStart);
-    this.activeWeekStart.set(weekStart);
-    this.persistViewedDate(target);
+    this.navigateToDate(target);
   }
 
   private applyHebrewSelection(): void {
@@ -2005,11 +2349,8 @@ export class WeeklyGridComponent {
     const hebrewMonth = this.selectedHebrewMonth();
     try {
       const target = this.hebrew.toGregorian(hebrewYear, hebrewMonth, 1);
+      this.navigateToDate(target);
       this.syncFiltersFromHebrewMonthYear(hebrewYear, hebrewMonth);
-      const weekStart = this.startOfWeek(target);
-      this.weekStart.set(weekStart);
-      this.activeWeekStart.set(weekStart);
-      this.persistViewedDate(target);
     } catch {
       this.toast.error('תאריך עברי לא תקין');
     }
@@ -2127,6 +2468,7 @@ export class WeeklyGridComponent {
 
       rows.push({
         date,
+        iso,
         dayLabel: DAY_NAMES_HE[day],
         hebrewDate: this.hebrew.toHebrew(date),
         gregorian: this.formatDate(date),
@@ -2312,24 +2654,20 @@ export class WeeklyGridComponent {
     return result;
   }
 
+  private startOfDay(date: Date): Date {
+    return startOfLocalDay(date);
+  }
+
   private startOfWeek(date: Date): Date {
-    const result = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-    const day = result.getDay(); // 0 = Sunday
-    result.setDate(result.getDate() - day);
-    return result;
+    return startOfWeekSunday(date);
   }
 
   private addDays(date: Date, days: number): Date {
-    const result = new Date(date);
-    result.setDate(result.getDate() + days);
-    return result;
+    return addLocalDays(date, days);
   }
 
   private toIsoDate(date: Date): string {
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    const d = String(date.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    return toLocalIsoDate(date);
   }
 
   protected formatDate(date: Date): string {
