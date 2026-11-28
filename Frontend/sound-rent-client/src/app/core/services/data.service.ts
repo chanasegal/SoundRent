@@ -310,7 +310,7 @@ export class DataService {
 
   createOrder(
     payload: OrderCreateUpdateDto,
-    options?: { quietConflict?: boolean; rethrowConflict?: boolean }
+    options?: { quietConflict?: boolean; rethrowConflict?: boolean; rethrowTransport?: boolean }
   ): Observable<OrderDto | null> {
     return this.http
       .post<OrderDto>(this.ordersBase, {
@@ -343,9 +343,13 @@ export class DataService {
    */
   private handleOrderWriteError(
     err: unknown,
-    options?: { quietConflict?: boolean; rethrowConflict?: boolean }
+    options?: { quietConflict?: boolean; rethrowConflict?: boolean; rethrowTransport?: boolean }
   ): Observable<OrderDto | null> {
-    const isConflict = err instanceof HttpErrorResponse && err.status === 409;
+    const status = err instanceof HttpErrorResponse ? err.status : 0;
+    if (options?.rethrowTransport && (status === 0 || status === 408 || status === 504)) {
+      return throwError(() => err);
+    }
+    const isConflict = status === 409;
     if (!(options?.quietConflict && isConflict)) {
       this.notifyHttpError(err);
     }

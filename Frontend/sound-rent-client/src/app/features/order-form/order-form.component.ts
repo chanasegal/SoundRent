@@ -103,6 +103,18 @@ import {
   sanitizeTypedCodesInput,
   shouldBlockTypedCodesKey
 } from '../../core/utils/mixer-default-accessory-merge';
+import {
+  accessoryRowKey,
+  createMixerKitLedger,
+  MixerKitLedger,
+  mixerSerialKey,
+  planMixerKitRemoval,
+  recordMixerKitInsertion,
+  recordUserAccessoryCode,
+  recordUserAccessoryQuantity
+} from '../../core/utils/mixer-kit-tracking';
+import { getApiErrorMessage } from '../../core/utils/http-api-error';
+import { findRecoverableCreatedOrder, isOrderTransportFailure } from './create-timeout-recovery';
 import { compareNumericCodes, sortNumericCodes } from '../../core/utils/numeric-code-sort';
 import {
   buildOrderDeleteConfirmMessage,
@@ -663,6 +675,12 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   private postCommitSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPostCommitAvailabilityRefresh = false;
   private readonly pendingPostCommitMixerCodes: string[] = [];
+  /** Automatic kit rows/codes inserted for each mixer serial still on the form. */
+  private mixerKitLedger: MixerKitLedger = createMixerKitLedger();
+  /** Invalidates in-flight kit responses when the form is reloaded. */
+  private mixerKitSession = 0;
+  /** Invalidates in-flight kit responses for one mixer serial after it is removed. */
+  private readonly mixerKitEpochs = new Map<string, number>();
   /** Cache for parseFreeTextAccessoryEntry — invalidated when the catalog signal changes. */
   private cachedDefsByNameLength: InventoryDefinitionDto[] | null = null;
   private cachedDefsByNameLengthSource: InventoryDefinitionDto[] | null = null;
@@ -1101,11 +1119,16 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       return;
     }
     event.preventDefault();
+    const removed = line.selectedCodes[line.selectedCodes.length - 1];
     this.patchDraftLine(lineId, { selectedCodes: line.selectedCodes.slice(0, -1) });
+    if (removed && this.isMixerInventoryDefinition(line.inventoryDefinitionId)) {
+      this.releaseMixerSerialIfDeselected(removed);
+    }
   }
 
   protected removeDraftCode(lineId: string, code: string, event: Event): void {
     event.stopPropagation();
+    const line = this.accessoryDraftLines().find((l) => l.id === lineId);
     this.accessoryDraftLines.update((lines) =>
       lines.map((l) =>
         l.id === lineId
@@ -1113,6 +1136,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
           : l
       )
     );
+    if (line && this.isMixerInventoryDefinition(line.inventoryDefinitionId)) {
+      this.releaseMixerSerialIfDeselected(code);
+    }
   }
 
   protected toggleDraftCodeSelection(lineId: string, code: string, event: Event): void {
@@ -1144,13 +1170,29 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     // Stay on the codes field so the user can tick more V's without committing the row.
     queueMicrotask(() => this.focusDraftCodesInput(lineId));
 
-    // Tablet/desktop: selecting a mixer unit code should attach its kit immediately,
-    // without waiting for a second Enter / full draft commit / navigation re-init.
-    if (selecting && line.inventoryDefinitionId != null) {
-      const def = this.inventoryStore.byId(line.inventoryDefinitionId);
-      if (def && this.resolveLinkedEquipmentType(def) === LoanedEquipmentType.Mixer) {
-        this.applyMixerDefaultAccessories(code);
+    if (line.inventoryDefinitionId == null) {
+      return;
+    }
+    const def = this.inventoryStore.byId(line.inventoryDefinitionId);
+    const isMixer = !!def && this.resolveLinkedEquipmentType(def) === LoanedEquipmentType.Mixer;
+    if (!selecting) {
+      if (isMixer) {
+        this.releaseMixerSerialIfDeselected(code);
       }
+      return;
+    }
+    if (!isMixer) {
+      recordUserAccessoryCode(
+        this.mixerKitLedger,
+        line.inventoryDefinitionId,
+        def ? this.resolveLinkedEquipmentType(def) : null,
+        code
+      );
+    }
+    // Selecting a mixer unit code attaches its kit immediately, without waiting
+    // for a second Enter / full draft commit / navigation re-init.
+    if (isMixer) {
+      this.applyMixerDefaultAccessories(code);
     }
   }
 
@@ -1244,7 +1286,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
         }
         if (
           !match.isAvailable &&
-          !this.isSerialOwnedByCurrentOrder(line.inventoryDefinitionId, match.serialCode)
+          !this.isSerialPersistedOnLoadedOrder(line.inventoryDefinitionId, match.serialCode)
         ) {
           this.toast.warning(`קוד "${match.serialCode}" כרגע תפוס ואינו זמין`);
           rejected.push(token);
@@ -1662,6 +1704,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       })
     );
     this.notifyEquipmentListChanged();
+    for (const code of codes) {
+      recordUserAccessoryCode(this.mixerKitLedger, def.id, linkedType, code);
+    }
     this.schedulePostCommitAccessorySync(
       linkedType === LoanedEquipmentType.Mixer ? codes : []
     );
@@ -1695,7 +1740,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       this.pendingPostCommitAvailabilityRefresh = false;
 
       for (const code of mixerCodes) {
-        this.applyMixerDefaultAccessories(code);
+        if (this.isMixerSerialSelected(code)) {
+          this.applyMixerDefaultAccessories(code);
+        }
       }
       if (needAvailability) {
         this.refreshAccessorySerialAvailability();
@@ -1716,18 +1763,10 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     /** Draft line currently committing — its own chips must not count as duplicates. */
     excludeDraftLineId?: string
   ): boolean {
-    const tempLine: AccessoryDraftLine = {
-      id: '__validate__',
-      query: label,
-      inventoryDefinitionId: definitionId,
-      quantity: Math.max(1, codes.length),
-      // Reserve codes being committed plus everything already on this order.
-      selectedCodes: [...codes],
-      codesQuery: '',
-      suggestOpen: false,
-      codesOpen: false
-    };
-    const options = this.serialOptionsForDraftLine(tempLine);
+    const options = this.resolveSerialOptions(
+      definitionId,
+      this.persistedSerialCodesForDefinition(definitionId)
+    );
     if (options.length === 0) {
       return true;
     }
@@ -1748,7 +1787,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
         this.toast.warning(`הקוד "${code}" כבר נבחר בהשאלה זו`);
         return false;
       }
-      if (!match.isAvailable && !this.isSerialOwnedByCurrentOrder(definitionId, code)) {
+      if (!match.isAvailable && !this.isSerialPersistedOnLoadedOrder(definitionId, code)) {
         this.toast.warning(`הקוד "${code}" אינו זמין כרגע להשאלה`);
         return false;
       }
@@ -1900,52 +1939,273 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     if (!parentSerial) {
       return;
     }
+    const session = this.mixerKitSession;
+    const epoch = this.mixerKitEpochs.get(mixerSerialKey(parentSerial)) ?? 0;
 
     this.data
       .getEquipmentDefaultAccessories(LoanedEquipmentType.Mixer, parentSerial)
       .subscribe((defaults) => {
+        if (!this.isMixerKitRequestCurrent(parentSerial, session, epoch)) {
+          return;
+        }
         if (!defaults?.length) {
           return;
         }
 
-        // Group by catalog definition when present; fall back to system type.
-        // Uncoded kit rows still count toward quantity so the accessory is added
-        // and a concrete serial can be chosen later on the order.
         const { byDefinition, byType } = groupMixerDefaultAccessories(defaults);
-
-        let addedAny = false;
+        const definitionIds = new Set<number>();
         for (const group of byDefinition) {
-          if (
-            group.inventoryDefinitionId != null &&
-            this.mergeDefaultAccessoryCodesForDefinition(
-              group.inventoryDefinitionId,
-              group.type,
-              group.codes,
-              group.uncodedCount
-            )
-          ) {
-            addedAny = true;
+          if (group.inventoryDefinitionId != null && group.inventoryDefinitionId > 0) {
+            definitionIds.add(group.inventoryDefinitionId);
           }
         }
         for (const group of byType) {
-          if (this.mergeDefaultAccessoryCodes(group.type, group.codes, group.uncodedCount)) {
-            addedAny = true;
+          const resolved = this.inventoryStore.definitionIdForType(group.type);
+          if (resolved != null && resolved > 0) {
+            definitionIds.add(resolved);
           }
         }
 
-        if (addedAny) {
-          this.notifyEquipmentListChanged();
-          this.refreshAccessorySerialAvailability();
-          this.toast.success(`נוסף ציוד נלווה קבוע למיקסר #${parentSerial}`);
-        }
+        this.loadConfirmedAccessoryAvailability([...definitionIds], session).subscribe({
+          next: () => {
+            if (!this.isMixerKitRequestCurrent(parentSerial, session, epoch)) {
+              return;
+            }
+            this.mergeConfirmedMixerKit(parentSerial, byDefinition, byType);
+          },
+          error: () => {
+            // Availability could not be confirmed. Do not insert kit serials.
+          }
+        });
       });
+  }
+
+  private mergeConfirmedMixerKit(
+    mixerSerial: string,
+    byDefinition: ReturnType<typeof groupMixerDefaultAccessories>['byDefinition'],
+    byType: ReturnType<typeof groupMixerDefaultAccessories>['byType']
+  ): void {
+    let addedAny = false;
+    for (const group of byDefinition) {
+      if (
+        group.inventoryDefinitionId != null &&
+        this.mergeDefaultAccessoryCodesForDefinition(
+          group.inventoryDefinitionId,
+          group.type,
+          group.codes,
+          group.uncodedCount,
+          mixerSerial
+        )
+      ) {
+        addedAny = true;
+      }
+    }
+    for (const group of byType) {
+      if (this.mergeDefaultAccessoryCodes(group.type, group.codes, group.uncodedCount, mixerSerial)) {
+        addedAny = true;
+      }
+    }
+
+    if (addedAny) {
+      this.notifyEquipmentListChanged();
+      this.refreshAccessorySerialAvailability();
+      this.toast.success(`נוסף ציוד נלווה קבוע למיקסר #${mixerSerial}`);
+    }
+  }
+
+  /**
+   * Fetches live availability for kit definitions and stores it before merge.
+   * Errors propagate so the caller does not treat unknown codes as free.
+   */
+  private loadConfirmedAccessoryAvailability(definitionIds: number[], session: number): Observable<void> {
+    const ids = [...new Set(definitionIds.filter((id) => id > 0))];
+    if (ids.length === 0) {
+      return of(undefined);
+    }
+    const excludeOrderId = this.editingId();
+    return this.data
+      .getAccessorySerialAvailability({
+        dates: this.orderReservationDates(),
+        inventoryDefinitionIds: ids,
+        excludeOrderId: excludeOrderId ?? null
+      })
+      .pipe(
+        map((groups) => {
+          if (session !== this.mixerKitSession) {
+            return;
+          }
+          const next = new Map(this.accessoryAvailabilityByDefinitionId());
+          const returned = new Map(
+            (groups ?? []).map((group) => [group.inventoryDefinitionId, group.options ?? []])
+          );
+          for (const id of ids) {
+            next.set(id, returned.get(id) ?? []);
+          }
+          this.accessoryAvailabilityByDefinitionId.set(next);
+        })
+      );
+  }
+
+  private isMixerKitRequestCurrent(serial: string, session: number, epoch: number): boolean {
+    return (
+      session === this.mixerKitSession &&
+      (this.mixerKitEpochs.get(mixerSerialKey(serial)) ?? 0) === epoch &&
+      this.isMixerSerialSelected(serial)
+    );
+  }
+
+  private isMixerInventoryDefinition(definitionId: number | null | undefined): boolean {
+    if (definitionId == null || !Number.isFinite(definitionId) || definitionId <= 0) {
+      return false;
+    }
+    const def = this.inventoryStore.byId(definitionId);
+    return !!def && this.resolveLinkedEquipmentType(def) === LoanedEquipmentType.Mixer;
+  }
+
+  private isMixerEquipmentRow(rowIndex: number): boolean {
+    const group = this.getRowGroup(rowIndex);
+    const type = group.get('loanedEquipmentType')?.value as LoanedEquipmentType | null;
+    if (type === LoanedEquipmentType.Mixer) {
+      return true;
+    }
+    return this.isMixerInventoryDefinition(Number(group.get('inventoryDefinitionId')?.value));
+  }
+
+  private isMixerSerialSelected(serial: string): boolean {
+    for (let i = 0; i < this.equipmentList.length; i++) {
+      if (!this.isMixerEquipmentRow(i)) {
+        continue;
+      }
+      const selected = (this.selectedCodesControl(i).value ?? []) as string[];
+      if (selected.some((code) => this.isSameSerialCode(code, serial))) {
+        return true;
+      }
+    }
+    for (const line of this.accessoryDraftLines()) {
+      if (!this.isMixerInventoryDefinition(line.inventoryDefinitionId)) {
+        continue;
+      }
+      if (line.selectedCodes.some((code) => this.isSameSerialCode(code, serial))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private releaseMixerSerialIfDeselected(serial: string): void {
+    if (!this.isMixerSerialSelected(serial)) {
+      this.releaseMixerSerialKit(serial);
+    }
+  }
+
+  /** Invalidate pending kit work for this serial and remove only what its kit inserted. */
+  private releaseMixerSerialKit(serial: string): void {
+    const key = mixerSerialKey(serial);
+    if (!key) {
+      return;
+    }
+    this.mixerKitEpochs.set(key, (this.mixerKitEpochs.get(key) ?? 0) + 1);
+    for (let i = this.pendingPostCommitMixerCodes.length - 1; i >= 0; i--) {
+      if (this.isSameSerialCode(this.pendingPostCommitMixerCodes[i] ?? '', serial)) {
+        this.pendingPostCommitMixerCodes.splice(i, 1);
+      }
+    }
+
+    const currentCodes = new Map<string, string[]>();
+    for (let i = 0; i < this.equipmentList.length; i++) {
+      const group = this.getRowGroup(i);
+      const defId = Number(group.get('inventoryDefinitionId')?.value);
+      const type = group.get('loanedEquipmentType')?.value as LoanedEquipmentType | null;
+      const rowKey = accessoryRowKey(Number.isFinite(defId) && defId > 0 ? defId : null, type);
+      currentCodes.set(rowKey, [...((group.get('selectedCodes')?.value as string[] | null) ?? [])]);
+    }
+    const removals = planMixerKitRemoval(this.mixerKitLedger, serial, currentCodes);
+    this.applyMixerKitRemovals(removals);
+  }
+
+  private applyMixerKitRemovals(
+    removals: ReturnType<typeof planMixerKitRemoval>
+  ): void {
+    if (removals.length === 0) {
+      return;
+    }
+    const indexesToRemove: number[] = [];
+    for (const removal of removals) {
+      const index = this.findEquipmentRowIndex(removal.inventoryDefinitionId, removal.loanedEquipmentType);
+      if (index < 0) {
+        continue;
+      }
+      if (removal.removeRow) {
+        indexesToRemove.push(index);
+        continue;
+      }
+      if (removal.codesToRemove.length > 0) {
+        const ctrl = this.selectedCodesControl(index);
+        const next = (ctrl.value ?? []).filter(
+          (code) => !removal.codesToRemove.some((removed) => this.isSameSerialCode(removed, code))
+        );
+        ctrl.setValue(next);
+        const initial = this.getRowGroup(index).get('initialCodes');
+        const initialCodes = (initial?.value as string[] | null) ?? [];
+        initial?.setValue(
+          initialCodes.filter(
+            (code) => !removal.codesToRemove.some((removed) => this.isSameSerialCode(removed, String(code)))
+          ),
+          { emitEvent: false }
+        );
+      }
+      this.getRowGroup(index).patchValue({ quantity: removal.quantity }, { emitEvent: false });
+    }
+
+    for (const index of [...new Set(indexesToRemove)].sort((a, b) => b - a)) {
+      if (index >= 0 && index < this.equipmentList.length) {
+        this.equipmentList.removeAt(index);
+      }
+    }
+    if ((this.accessorySerialDropdownRow() ?? -1) >= this.equipmentList.length) {
+      this.accessorySerialDropdownRow.set(null);
+      this.accessorySerialQuickEntry.set('');
+    }
+    this.notifyEquipmentListChanged();
+    this.refreshAccessorySerialAvailability();
+  }
+
+  private findEquipmentRowIndex(
+    inventoryDefinitionId: number | null,
+    type: LoanedEquipmentType | null
+  ): number {
+    if (inventoryDefinitionId != null && inventoryDefinitionId > 0) {
+      const byId = this.equipmentList.controls.findIndex(
+        (control) =>
+          Number((control as FormGroup).get('inventoryDefinitionId')?.value) === inventoryDefinitionId
+      );
+      if (byId >= 0) {
+        return byId;
+      }
+    }
+    if (type == null) {
+      return -1;
+    }
+    const typeDefinitionId = this.inventoryStore.definitionIdForType(type) ?? -1;
+    return this.equipmentList.controls.findIndex(
+      (control) =>
+        Number((control as FormGroup).get('inventoryDefinitionId')?.value) === typeDefinitionId
+    );
+  }
+
+  private resetMixerKitTracking(): void {
+    this.mixerKitSession++;
+    this.mixerKitLedger = createMixerKitLedger();
+    this.mixerKitEpochs.clear();
+    this.pendingPostCommitMixerCodes.length = 0;
   }
 
   private mergeDefaultAccessoryCodesForDefinition(
     inventoryDefinitionId: number,
     type: LoanedEquipmentType | null,
     codes: string[],
-    uncodedCount = 0
+    uncodedCount = 0,
+    mixerSerial = ''
   ): boolean {
     if (codes.length === 0 && uncodedCount <= 0) {
       return false;
@@ -1958,11 +2218,11 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     if (rowIndex < 0) {
       const def = this.inventoryStore.byId(inventoryDefinitionId);
       if (!def) {
-        return type ? this.mergeDefaultAccessoryCodes(type, codes, uncodedCount) : false;
+        return type ? this.mergeDefaultAccessoryCodes(type, codes, uncodedCount, mixerSerial) : false;
       }
       const filtered =
         codes.length > 0
-          ? this.filterAvailableCodesForDefinition(inventoryDefinitionId, codes)
+          ? this.filterAvailableCodesForDefinition(inventoryDefinitionId, codes, [], true)
           : { available: [] as string[], skippedTaken: 0 };
       if (filtered.available.length === 0 && uncodedCount <= 0) {
         if (filtered.skippedTaken > 0) {
@@ -1981,6 +2241,14 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
           isCustomItem: type == null
         })
       );
+      this.rememberMixerKitInsertion(mixerSerial, {
+        inventoryDefinitionId: def.id,
+        loanedEquipmentType: type,
+        codes: filtered.available,
+        uncodedCount,
+        createdRow: true,
+        quantityBefore: null
+      });
       if (filtered.skippedTaken > 0) {
         this.toast.warning('חלק מציוד הנלווה הקבוע תפוס ולא נוסף להשאלה');
       }
@@ -1995,7 +2263,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     const current = [...(ctrl.value ?? [])];
     const filtered =
       codes.length > 0
-        ? this.filterAvailableCodesForDefinition(inventoryDefinitionId, codes, current)
+        ? this.filterAvailableCodesForDefinition(inventoryDefinitionId, codes, current, true)
         : { available: [] as string[], skippedTaken: 0 };
     let changed = false;
     for (const code of filtered.available) {
@@ -2025,8 +2293,15 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       ctrl.setValue(current);
       ctrl.markAsDirty();
     }
-    // Preserve the customer's ordered quantity; only raise when more kit units are needed.
     this.getRowGroup(rowIndex).patchValue({ quantity: nextQuantity }, { emitEvent: false });
+    this.rememberMixerKitInsertion(mixerSerial, {
+      inventoryDefinitionId,
+      loanedEquipmentType: type,
+      codes: filtered.available,
+      uncodedCount: nextQuantity > existingQuantity ? uncodedCount : 0,
+      createdRow: false,
+      quantityBefore: existingQuantity
+    });
     if (filtered.skippedTaken > 0) {
       this.toast.warning('חלק מציוד הנלווה הקבוע תפוס ולא נוסף להשאלה');
     }
@@ -2037,7 +2312,8 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   private mergeDefaultAccessoryCodes(
     type: LoanedEquipmentType,
     codes: string[],
-    uncodedCount = 0
+    uncodedCount = 0,
+    mixerSerial = ''
   ): boolean {
     if (codes.length === 0 && uncodedCount <= 0) {
       return false;
@@ -2055,7 +2331,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       }
       const filtered =
         codes.length > 0
-          ? this.filterAvailableCodesForDefinition(def.id, codes)
+          ? this.filterAvailableCodesForDefinition(def.id, codes, [], true)
           : { available: [] as string[], skippedTaken: 0 };
       if (filtered.available.length === 0 && uncodedCount <= 0) {
         if (filtered.skippedTaken > 0) {
@@ -2074,6 +2350,14 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
           isCustomItem: false
         })
       );
+      this.rememberMixerKitInsertion(mixerSerial, {
+        inventoryDefinitionId: def.id,
+        loanedEquipmentType: type,
+        codes: filtered.available,
+        uncodedCount,
+        createdRow: true,
+        quantityBefore: null
+      });
       if (filtered.skippedTaken > 0) {
         this.toast.warning('חלק מציוד הנלווה הקבוע תפוס ולא נוסף להשאלה');
       }
@@ -2089,7 +2373,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     const current = [...(ctrl.value ?? [])];
     const filtered =
       codes.length > 0
-        ? this.filterAvailableCodesForDefinition(defId, codes, current)
+        ? this.filterAvailableCodesForDefinition(defId, codes, current, true)
         : { available: [] as string[], skippedTaken: 0 };
     let changed = false;
     for (const code of filtered.available) {
@@ -2119,19 +2403,50 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       ctrl.setValue(current);
       ctrl.markAsDirty();
     }
-    // Preserve the customer's ordered quantity; only raise when more kit units are needed.
     this.getRowGroup(rowIndex).patchValue({ quantity: nextQuantity }, { emitEvent: false });
+    this.rememberMixerKitInsertion(mixerSerial, {
+      inventoryDefinitionId: defId,
+      loanedEquipmentType: type,
+      codes: filtered.available,
+      uncodedCount: nextQuantity > existingQuantity ? uncodedCount : 0,
+      createdRow: false,
+      quantityBefore: existingQuantity
+    });
     if (filtered.skippedTaken > 0) {
       this.toast.warning('חלק מציוד הנלווה הקבוע תפוס ולא נוסף להשאלה');
     }
     return true;
   }
 
+  private rememberMixerKitInsertion(
+    mixerSerial: string,
+    slot: {
+      inventoryDefinitionId: number | null;
+      loanedEquipmentType: LoanedEquipmentType | null;
+      codes: string[];
+      uncodedCount: number;
+      createdRow: boolean;
+      quantityBefore: number | null;
+    }
+  ): void {
+    if (!mixerSerial.trim()) {
+      return;
+    }
+    recordMixerKitInsertion(this.mixerKitLedger, mixerSerial, {
+      rowKey: accessoryRowKey(slot.inventoryDefinitionId, slot.loanedEquipmentType),
+      ...slot
+    });
+  }
+
   private filterAvailableCodesForDefinition(
     inventoryDefinitionId: number,
     codes: string[],
-    alreadySelected: string[] = []
+    alreadySelected: string[] = [],
+    requireConfirmedAvailability = false
   ): { available: string[]; skippedTaken: number } {
+    if (requireConfirmedAvailability) {
+      return this.filterConfirmedKitCodes(inventoryDefinitionId, codes, alreadySelected);
+    }
     const reserved = this.orderOwnedSerialCodesForDefinition(
       inventoryDefinitionId,
       alreadySelected
@@ -2171,6 +2486,51 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       }
       available.push(trimmed);
       selectedKeys.add(key);
+    }
+    return { available, skippedTaken };
+  }
+
+  /**
+   * Kit merge only. Missing live availability, an unknown code, or an unavailable code
+   * is not treated as free. Catalog fallback is intentionally not used here.
+   */
+  private filterConfirmedKitCodes(
+    inventoryDefinitionId: number,
+    codes: string[],
+    alreadySelected: string[]
+  ): { available: string[]; skippedTaken: number } {
+    const live = this.accessoryAvailabilityByDefinitionId().get(inventoryDefinitionId);
+    const selectedKeys = new Set(
+      alreadySelected.map((code) => code.trim().toLowerCase()).filter((code) => code.length > 0)
+    );
+    const available: string[] = [];
+    let skippedTaken = 0;
+    if (live == null) {
+      return {
+        available,
+        skippedTaken: codes.filter((code) => code.trim().length > 0).length
+      };
+    }
+    for (const code of codes) {
+      const trimmed = code.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const key = trimmed.toLowerCase();
+      if (selectedKeys.has(key)) {
+        continue;
+      }
+      const match = live.find((opt) => this.isSameSerialCode(opt.serialCode, trimmed));
+      if (!match) {
+        skippedTaken++;
+        continue;
+      }
+      if (match.isAvailable || this.isSerialPersistedOnLoadedOrder(inventoryDefinitionId, trimmed)) {
+        available.push(match.serialCode.trim() || trimmed);
+        selectedKeys.add(key);
+        continue;
+      }
+      skippedTaken++;
     }
     return { available, skippedTaken };
   }
@@ -2284,6 +2644,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       this.toast.warning('לא ניתן להסיר שורה שנעולה לאחר רישום החזרה');
       return;
     }
+    const mixerCodes = this.isMixerEquipmentRow(index)
+      ? [...(this.selectedCodesControl(index).value ?? [])]
+      : [];
     this.equipmentList.removeAt(index);
     this.notifyEquipmentListChanged();
     if (this.accessorySerialDropdownRow() === index) {
@@ -2293,6 +2656,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       this.accessorySerialDropdownRow.update((cur) => (cur == null ? null : cur - 1));
     }
     this.refreshAccessorySerialAvailability();
+    for (const code of mixerCodes) {
+      this.releaseMixerSerialIfDeselected(String(code));
+    }
   }
 
   protected updateAccessoryQuantity(rowIndex: number, raw: string): void {
@@ -2301,7 +2667,16 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     }
     const parsed = Number.parseInt(raw, 10);
     const quantity = Number.isFinite(parsed) ? Math.max(1, parsed) : 1;
-    this.getRowGroup(rowIndex).patchValue({ quantity }, { emitEvent: false });
+    const group = this.getRowGroup(rowIndex);
+    const defId = Number(group.get('inventoryDefinitionId')?.value);
+    const type = group.get('loanedEquipmentType')?.value as LoanedEquipmentType | null;
+    recordUserAccessoryQuantity(
+      this.mixerKitLedger,
+      Number.isFinite(defId) && defId > 0 ? defId : null,
+      type,
+      quantity
+    );
+    group.patchValue({ quantity }, { emitEvent: false });
   }
 
   protected serialOptionsForRow(rowIndex: number): AccessorySerialOptionDto[] {
@@ -2732,17 +3107,28 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     }
     ctrl.setValue(unique);
     ctrl.markAsDirty();
-    const currentQuantity = Number(this.getRowGroup(rowIndex).get('quantity')?.value) || 1;
+    const group = this.getRowGroup(rowIndex);
+    const currentQuantity = Number(group.get('quantity')?.value) || 1;
     const quantity = Math.max(currentQuantity, unique.length, 1);
-    this.getRowGroup(rowIndex).patchValue({ quantity }, { emitEvent: false });
+    group.patchValue({ quantity }, { emitEvent: false });
 
+    const type = group.get('loanedEquipmentType')?.value as LoanedEquipmentType | null;
+    const defId = Number(group.get('inventoryDefinitionId')?.value);
+    const mixerRow = type === LoanedEquipmentType.Mixer || this.isMixerInventoryDefinition(defId);
     if (checked) {
-      const type = this.getRowGroup(rowIndex).get('loanedEquipmentType')?.value as
-        | LoanedEquipmentType
-        | null;
-      if (type === LoanedEquipmentType.Mixer) {
+      if (!mixerRow) {
+        recordUserAccessoryCode(
+          this.mixerKitLedger,
+          Number.isFinite(defId) && defId > 0 ? defId : null,
+          type,
+          code
+        );
+      }
+      if (mixerRow) {
         this.applyMixerDefaultAccessories(code);
       }
+    } else if (mixerRow) {
+      this.releaseMixerSerialIfDeselected(code);
     }
   }
 
@@ -3066,6 +3452,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     }
     this.pendingPostCommitMixerCodes.length = 0;
     this.pendingPostCommitAvailabilityRefresh = false;
+    this.resetMixerKitTracking();
   }
 
   /** Persist when the tab/window is closing or the page is being hidden. */
@@ -3539,27 +3926,58 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   }
 
   /**
-   * True when the code already belongs to this equipment row on the current order
-   * (`initialCodes` / selected) or has a recorded return status (returned / not-returned).
-   * Such codes must not be treated as "occupied by another loan".
+   * True when the code is already persisted on the loaded order, or has a recorded
+   * return status. Newly selected codes stay in `selectedCodes` and must still be
+   * availability-checked.
    */
   private isExistingRowSerialCode(rowIndex: number, code: string): boolean {
     const group = this.getRowGroup(rowIndex);
-    const initial = (group.get('initialCodes')?.value as string[] | null) ?? [];
-    if (initial.some((c) => this.isSameSerialCode(String(c), code))) {
-      return true;
-    }
-    const selected = (group.get('selectedCodes')?.value as string[] | null) ?? [];
-    if (selected.some((c) => this.isSameSerialCode(String(c), code))) {
-      return true;
-    }
     const defId = Number(group.get('inventoryDefinitionId')?.value);
-    if (Number.isFinite(defId) && defId > 0 && this.isSerialOwnedByCurrentOrder(defId, code)) {
+    if (Number.isFinite(defId) && defId > 0 && this.isSerialPersistedOnLoadedOrder(defId, code)) {
       return true;
     }
     return (
       this.isAccessorySerialLocked(rowIndex, code) ||
       this.isAccessorySerialNotReturned(rowIndex, code)
+    );
+  }
+
+  /** Serials stored on the order currently open for update. Empty for a new order. */
+  private persistedSerialCodesForDefinition(definitionId: number): string[] {
+    const orderId = this.editingId();
+    const order = this.loadedOrder();
+    if (orderId == null || order == null || order.id !== orderId || definitionId <= 0) {
+      return [];
+    }
+    const codes: string[] = [];
+    for (const line of order.loanedEquipments ?? []) {
+      const lineDef =
+        line.inventoryDefinitionId ??
+        (line.loanedEquipmentType
+          ? this.inventoryStore.definitionIdForType(line.loanedEquipmentType)
+          : null);
+      if (lineDef !== definitionId) {
+        continue;
+      }
+      for (const note of line.notes ?? []) {
+        const content = (note.content ?? '').trim();
+        if (content) {
+          codes.push(content);
+        }
+      }
+    }
+    return codes;
+  }
+
+  private isSerialPersistedOnLoadedOrder(
+    definitionId: number | null | undefined,
+    code: string
+  ): boolean {
+    if (definitionId == null || definitionId <= 0 || !code.trim()) {
+      return false;
+    }
+    return this.persistedSerialCodesForDefinition(definitionId).some((owned) =>
+      this.isSameSerialCode(owned, code)
     );
   }
 
@@ -3576,7 +3994,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       const codes = selected.map((c) => String(c).trim()).filter((c) => c.length > 0);
       const label = String(group.get('label')?.value ?? def?.displayName ?? 'פריט');
 
-      const options = this.serialOptionsForRow(i);
+      const options = this.resolveSerialOptions(defId, this.persistedSerialCodesForDefinition(defId));
       for (const code of codes) {
         const claimKey = `${defId}|${code.toLowerCase()}`;
         if (claimed.has(claimKey)) {
@@ -4367,11 +4785,14 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       const id = this.editingId();
       return id !== null
         ? this.data.updateOrder(id, p, writeOpts)
-        : this.data.createOrder(p, writeOpts);
+        : this.data.createOrder(p, { ...writeOpts, rethrowTransport: true });
     };
 
     return sendOnce(payload).pipe(
       catchError((err) => {
+        if (this.editingId() === null && isOrderTransportFailure(err)) {
+          return this.recoverCreateAfterTransportFailure(payload, err);
+        }
         // Auto-save 409: refresh server line ids and retry once with the latest form payload.
         if (
           !isAuto ||
@@ -4404,6 +4825,39 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
             return this.data.updateOrder(orderId, next, { quietConflict: true });
           })
         );
+      })
+    );
+  }
+
+  /**
+   * A create that timed out may already be stored. Adopt it only when one recent
+   * order matches this payload, then save again as an update so the current order
+   * is excluded from availability checks.
+   */
+  private recoverCreateAfterTransportFailure(
+    payload: OrderCreateUpdateDto,
+    err: unknown
+  ): Observable<OrderDto | null> {
+    const phone = (payload.phone ?? '').trim();
+    if (!phone) {
+      this.toast.error(getApiErrorMessage(err));
+      return of(null);
+    }
+    return this.data.searchOrdersByCustomer(phone, { background: true }).pipe(
+      switchMap((orders) => {
+        const match = findRecoverableCreatedOrder(orders ?? [], payload, Date.now());
+        if (!match) {
+          this.toast.error(getApiErrorMessage(err));
+          return of(null);
+        }
+        // match.id is the order excluded from availability validation. editingId stays
+        // unset until the save batch finishes, so later bookings in the same submit
+        // remain creates. The form adopts the saved id after the batch succeeds.
+        return this.data.updateOrder(match.id, payload);
+      }),
+      catchError(() => {
+        this.toast.error(getApiErrorMessage(err));
+        return of(null);
       })
     );
   }
@@ -4441,6 +4895,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
   protected clearForm(): void {
     this.suppressAutoSave = true;
+    this.resetMixerKitTracking();
     const today = new Date();
     const todayIso = this.toIso(today);
     const todayParts = this.hebrew.toHebrewParts(today);
@@ -6409,6 +6864,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   /** Rebuild the reactive form from a minimized draft snapshot. */
   private applySoundOrderDraft(draft: SoundOrderDraftPayload): void {
     this.suppressAutoSave = true;
+    this.resetMixerKitTracking();
     this.editingId.set(draft.editingId);
     this.orderCancelled.set(draft.orderCancelled);
     this.phone1DigitsSig.set(draft.phone1Digits ?? '');
@@ -6627,6 +7083,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   }
 
   private populateFormFromOrder(order: OrderDto, mode: 'edit' | 'renew'): void {
+    this.resetMixerKitTracking();
     if (mode === 'edit') {
       this.existingCustomerMatch.set(null);
     }

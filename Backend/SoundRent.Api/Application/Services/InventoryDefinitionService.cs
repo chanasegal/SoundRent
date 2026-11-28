@@ -336,15 +336,23 @@ public class InventoryDefinitionService : IInventoryDefinitionService
                 await GetAllSerialCodesOnOrderAsync(excludedOrderIdForFlat, cancellationToken));
         }
 
-        var activeByDef = await GetActiveAssignedCodesAsync(
-            excludeOrderId is int excluded ? new HashSet<int> { excluded } : null,
-            cancellationToken);
+        var excludedIds = excludeOrderId is int excluded ? new HashSet<int> { excluded } : null;
+        // Direct notes and mixer-inherited occupancy are separate. An accessory is not
+        // taken merely because its MixerId points at a mixer serial in this payload that
+        // is not itself loaned on another order. A direct note, or a link to a different
+        // mixer that is loaned elsewhere, still rejects.
+        var directByDef = await GetActiveAssignedCodesAsync(
+            excludedIds,
+            cancellationToken,
+            includeMixerCascade: false);
+        var inheritedByDef = await InheritedMixerOccupancyAsync(directByDef, cancellationToken);
         var claimedInRequest = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         _logger.LogInformation(
-            "[SerialAvailability] ValidateOrderInventorySerials catalogLines={Lines} activeTaken={Active} reservedOnOrder={Reserved} flatCodesOnOrder=[{Flat}]",
+            "[SerialAvailability] ValidateOrderInventorySerials catalogLines={Lines} directTaken={Direct} inheritedTaken={Inherited} reservedOnOrder={Reserved} flatCodesOnOrder=[{Flat}]",
             string.Join("; ", catalogLines.Select(x => $"defId={x.DefinitionId}")),
-            FormatTakenMap(activeByDef),
+            FormatTakenMap(directByDef),
+            FormatTakenMap(inheritedByDef),
             FormatTakenMap(reservedByDef),
             string.Join(",", codesOnExcludedOrder.OrderBy(c => c)));
 
@@ -380,8 +388,10 @@ public class InventoryDefinitionService : IInventoryDefinitionService
 
             reservedByDef.TryGetValue(definitionId, out var reserved);
             reserved ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            activeByDef.TryGetValue(definitionId, out var active);
-            active ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            directByDef.TryGetValue(definitionId, out var direct);
+            direct ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            inheritedByDef.TryGetValue(definitionId, out var inherited);
+            inherited ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var entry in selectedCodes)
             {
@@ -422,16 +432,19 @@ public class InventoryDefinitionService : IInventoryDefinitionService
                     && status is AccessorySerialPhysicalStatus.LoanedOut
                         or AccessorySerialPhysicalStatus.Missing
                         or AccessorySerialPhysicalStatus.InRepair;
-                var unavailableByActiveLoan = active.Contains(entry.Code);
+                var unavailableByDirectLoan = direct.Contains(entry.Code);
+                var unavailableByInheritedMixer = inherited.Contains(entry.Code);
+                var unavailableByActiveLoan = unavailableByDirectLoan || unavailableByInheritedMixer;
 
                 _logger.LogInformation(
-                    "[SerialAvailability] Validate CHECK defId={DefId} label={Label} code={Code} status={Status} unavailableByStatus={ByStatus} unavailableByActiveLoan={ByLoan} isOnExcludedOrder={OnOrder} → {Decision}",
+                    "[SerialAvailability] Validate CHECK defId={DefId} label={Label} code={Code} status={Status} unavailableByStatus={ByStatus} directLoan={Direct} inheritedMixer={Inherited} isOnExcludedOrder={OnOrder} → {Decision}",
                     definitionId,
                     label,
                     entry.Code,
                     statusByCode.TryGetValue(entry.Code, out var st) ? st.ToString() : "(missing)",
                     unavailableByStatus,
-                    unavailableByActiveLoan,
+                    unavailableByDirectLoan,
+                    unavailableByInheritedMixer,
                     isOnExcludedOrder,
                     unavailableByStatus || unavailableByActiveLoan ? "REJECT taken" : "ALLOW");
 
@@ -1379,9 +1392,10 @@ public class InventoryDefinitionService : IInventoryDefinitionService
             }
         }
 
-        var result = GroupCodesByDefinitionId(mappedPairs);
-        await EnrichActiveAssignedFromAttachedMixersAsync(result, cancellationToken);
-        return result;
+        // Notes actually stored on the order only. Kit links are not ownership:
+        // an accessory is exempt on update only when this order has its own note,
+        // or validation separately ignores occupancy inherited from a mixer in the payload.
+        return GroupCodesByDefinitionId(mappedPairs);
     }
 
     /// <summary>Every non-empty serial note on the order (returned + unreturned), ignoring catalog id.</summary>
@@ -1477,7 +1491,8 @@ public class InventoryDefinitionService : IInventoryDefinitionService
 
     private async Task<Dictionary<int, HashSet<string>>> GetActiveAssignedCodesAsync(
         IReadOnlySet<int>? excludeOrderIds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeMixerCascade = true)
     {
         // Do not filter IsCustomItem: quick-loan historically persisted catalog units
         // (e.g. Mixer #90) as custom lines with CustomItemName only.
@@ -1545,7 +1560,10 @@ public class InventoryDefinitionService : IInventoryDefinitionService
         }
 
         var result = GroupCodesByDefinitionId(mappedPairs);
-        await EnrichActiveAssignedFromAttachedMixersAsync(result, cancellationToken);
+        if (includeMixerCascade)
+        {
+            await EnrichActiveAssignedFromAttachedMixersAsync(result, cancellationToken);
+        }
 
         _logger.LogInformation(
             "[SerialAvailability] GetActiveAssignedCodes FINAL taken map (after kit cascade)={Taken}",
@@ -1581,6 +1599,43 @@ public class InventoryDefinitionService : IInventoryDefinitionService
         return (byId, byType, byName);
     }
 
+    private async Task<int?> ResolveMixerDefinitionIdAsync(CancellationToken cancellationToken)
+    {
+        var lookup = await LoadCatalogDefinitionLookupAsync(cancellationToken);
+        return lookup.ByType.TryGetValue(LoanedEquipmentType.Mixer, out var id) ? id : null;
+    }
+
+    /// <summary>
+    /// Accessory codes that are taken only because their <c>MixerId</c> points at a mixer
+    /// serial loaned on some other live order. Direct notes are not included.
+    /// </summary>
+    private async Task<Dictionary<int, HashSet<string>>> InheritedMixerOccupancyAsync(
+        Dictionary<int, HashSet<string>> directByDef,
+        CancellationToken cancellationToken)
+    {
+        var seed = directByDef.ToDictionary(
+            pair => pair.Key,
+            pair => new HashSet<string>(pair.Value, StringComparer.OrdinalIgnoreCase));
+        await EnrichActiveAssignedFromAttachedMixersAsync(seed, cancellationToken);
+
+        var inherited = new Dictionary<int, HashSet<string>>();
+        foreach (var (definitionId, codes) in seed)
+        {
+            directByDef.TryGetValue(definitionId, out var direct);
+            foreach (var code in codes)
+            {
+                if (direct is not null && direct.Contains(code))
+                {
+                    continue;
+                }
+
+                AddActiveAssignedCode(inherited, definitionId, code);
+            }
+        }
+
+        return inherited;
+    }
+
     private async Task EnrichActiveAssignedFromAttachedMixersAsync(
         Dictionary<int, HashSet<string>> activeByDef,
         CancellationToken cancellationToken)
@@ -1589,6 +1644,14 @@ public class InventoryDefinitionService : IInventoryDefinitionService
         {
             _logger.LogInformation(
                 "[SerialAvailability] KitCascade SKIP — no active assigned codes to cascade from");
+            return;
+        }
+
+        var mixerDefinitionId = await ResolveMixerDefinitionIdAsync(cancellationToken);
+        if (mixerDefinitionId is not int mixerDefId)
+        {
+            _logger.LogInformation(
+                "[SerialAvailability] KitCascade SKIP — no mixer catalog definition");
             return;
         }
 
@@ -1614,6 +1677,11 @@ public class InventoryDefinitionService : IInventoryDefinitionService
             foreach (var row in attached)
             {
                 if (!mixerById.TryGetValue(row.MixerId, out var mixer))
+                {
+                    continue;
+                }
+
+                if (mixer.InventoryDefinitionId != mixerDefId)
                 {
                     continue;
                 }
@@ -2129,7 +2197,7 @@ public class InventoryDefinitionService : IInventoryDefinitionService
         var parentIdList = parentSerialIds.Distinct().ToList();
         var parents = await _db.InventorySerialCodes
             .Where(s => parentIdList.Contains(s.Id))
-            .Select(s => new { s.Id, SerialCode = s.SerialCode.Trim() })
+            .Select(s => new { s.Id, s.InventoryDefinitionId, SerialCode = s.SerialCode.Trim() })
             .ToListAsync(cancellationToken);
 
         if (parents.Count == 0)
@@ -2137,17 +2205,30 @@ public class InventoryDefinitionService : IInventoryDefinitionService
             return false;
         }
 
+        // Only a mixer-catalog serial is a kit parent. A microphone or cable that happens
+        // to use the same serial text must not receive the mixer's default accessories.
+        var mixerDefinitionId = await ResolveMixerDefinitionIdAsync(cancellationToken);
+        var mixerParents = mixerDefinitionId is int mixerDefId
+            ? parents.Where(p => p.InventoryDefinitionId == mixerDefId).ToList()
+            : [];
+        if (mixerParents.Count == 0)
+        {
+            return false;
+        }
+
+        var mixerParentIds = mixerParents.Select(p => p.Id).ToHashSet();
         var attachedById = new Dictionary<int, InventorySerialCode>();
 
         foreach (var serial in await _db.InventorySerialCodes
-                     .Where(s => s.MixerId != null && parentIdList.Contains(s.MixerId.Value))
+                     .Where(s => s.MixerId != null && mixerParentIds.Contains(s.MixerId.Value))
                      .ToListAsync(cancellationToken))
         {
             attachedById[serial.Id] = serial;
         }
 
         // Fallback: kit mappings may exist without MixerId (pre-migration / unsynced rows).
-        var parentCodes = parents
+        // Match the exact mixer inventory row. Skip the code when more than one mixer row shares it.
+        var parentCodes = mixerParents
             .Where(p => p.SerialCode.Length > 0)
             .Select(p => p.SerialCode)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -2169,10 +2250,17 @@ public class InventoryDefinitionService : IInventoryDefinitionService
 
             if (kitRows.Count > 0)
             {
-                var parentIdByCode = parents
-                    .Where(p => p.SerialCode.Length > 0)
-                    .GroupBy(p => p.SerialCode, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.OrdinalIgnoreCase);
+                var parentIdByCode = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (var group in mixerParents
+                             .Where(p => p.SerialCode.Length > 0)
+                             .GroupBy(p => p.SerialCode, StringComparer.OrdinalIgnoreCase))
+                {
+                    var ids = group.Select(p => p.Id).Distinct().ToList();
+                    if (ids.Count == 1)
+                    {
+                        parentIdByCode[group.Key] = ids[0];
+                    }
+                }
 
                 var kitDefIds = kitRows.Select(k => k.DefinitionId).Distinct().ToList();
                 var kitCodes = kitRows
