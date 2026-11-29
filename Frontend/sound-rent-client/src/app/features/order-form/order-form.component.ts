@@ -46,6 +46,7 @@ import {
   mergeMap,
   Observable,
   of,
+  shareReplay,
   startWith,
   switchMap,
   tap,
@@ -114,6 +115,14 @@ import {
   recordUserAccessoryQuantity
 } from '../../core/utils/mixer-kit-tracking';
 import { getApiErrorMessage } from '../../core/utils/http-api-error';
+import {
+  availabilityContextKey,
+  definitionIdsMissingAvailability,
+  mixerKitRequestKey,
+  MixerKitRequestContext,
+  planMixerKitRequest,
+  shouldApplyMixerKitResult
+} from '../../core/utils/mixer-kit-request';
 import { findRecoverableCreatedOrder, isOrderTransportFailure } from './create-timeout-recovery';
 import { compareNumericCodes, sortNumericCodes } from '../../core/utils/numeric-code-sort';
 import {
@@ -661,7 +670,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
    */
   protected readonly equipmentListRevision = signal(0);
   /** Coalesces accessory serial availability fetches (cancels stale in-flight requests). */
-  private readonly accessoryAvailabilityRefresh$ = new Subject<void>();
+  private readonly accessoryAvailabilityRefresh$ = new Subject<boolean>();
   /**
    * Bumped on every refresh request so responses from an older excludeOrderId
    * (or a superseded fetch) cannot overwrite a newer availability map.
@@ -681,6 +690,22 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   private mixerKitSession = 0;
   /** Invalidates in-flight kit responses for one mixer serial after it is removed. */
   private readonly mixerKitEpochs = new Map<string, number>();
+  /** In-flight kit load shared by select and commit for the same mixer context. */
+  private readonly mixerKitInFlight = new Map<
+    string,
+    { requestKey: string; serial: string; run: Observable<void> }
+  >();
+  /** Request key of a kit load that already finished for the current context. */
+  private readonly mixerKitApplied = new Map<string, string>();
+  /** Definition ids confirmed by the kit load for one order and reservation. */
+  private confirmedKitAvailabilityKey: string | null = null;
+  private readonly confirmedKitDefinitionIds = new Set<number>();
+  /** Last reservation the form refresh observed. The first value does not reload kits. */
+  private lastReservationKey = '';
+  /** True while a save is waiting on kit checks, without locking the form. */
+  private mixerKitSaveDeferred = false;
+  /** Small indicator beside the borrowed-equipment section. Does not block editing. */
+  protected readonly mixerKitCheckPending = signal(false);
   /** Cache for parseFreeTextAccessoryEntry — invalidated when the catalog signal changes. */
   private cachedDefsByNameLength: InventoryDefinitionDto[] | null = null;
   private cachedDefsByNameLengthSource: InventoryDefinitionDto[] | null = null;
@@ -1739,14 +1764,25 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       const needAvailability = this.pendingPostCommitAvailabilityRefresh;
       this.pendingPostCommitAvailabilityRefresh = false;
 
+      const runs: Observable<void>[] = [];
       for (const code of mixerCodes) {
         if (this.isMixerSerialSelected(code)) {
-          this.applyMixerDefaultAccessories(code);
+          runs.push(this.applyMixerDefaultAccessories(code));
         }
       }
-      if (needAvailability) {
-        this.refreshAccessorySerialAvailability();
+      const refreshAfter = (): void => {
+        if (!needAvailability) {
+          return;
+        }
+        // Mixer commits already confirmed their kit definitions. Refresh only what is left,
+        // without the full-screen spinner. Other commits keep the previous refresh.
+        this.refreshAccessorySerialAvailability({ background: mixerCodes.length > 0 });
+      };
+      if (runs.length === 0) {
+        refreshAfter();
+        return;
       }
+      forkJoin(runs).subscribe({ next: refreshAfter, error: refreshAfter });
     }, OrderFormComponent.POST_COMMIT_NETWORK_DEBOUNCE_MS);
   }
 
@@ -1932,52 +1968,100 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
   /**
    * When a specific Mixer unit code is selected, attach only that unit's
-   * configured default accessory codes.
+   * configured default accessory codes. Selecting and then committing the same
+   * serial shares one defaults GET and one availability POST.
    */
-  private applyMixerDefaultAccessories(mixerSerialCode: string): void {
+  private applyMixerDefaultAccessories(mixerSerialCode: string): Observable<void> {
     const parentSerial = mixerSerialCode.trim();
     if (!parentSerial) {
-      return;
+      return of(undefined);
     }
-    const session = this.mixerKitSession;
-    const epoch = this.mixerKitEpochs.get(mixerSerialKey(parentSerial)) ?? 0;
+    const context = this.mixerKitRequestContext(parentSerial);
+    const requestKey = mixerKitRequestKey(context);
+    const inFlight = this.mixerKitInFlight.get(context.serialKey);
+    const plan = planMixerKitRequest(
+      requestKey,
+      inFlight?.requestKey ?? null,
+      this.mixerKitApplied.get(context.serialKey) ?? null
+    );
+    if (plan === 'join' && inFlight) {
+      return inFlight.run;
+    }
+    if (plan === 'reuse') {
+      return of(undefined);
+    }
 
-    this.data
-      .getEquipmentDefaultAccessories(LoanedEquipmentType.Mixer, parentSerial)
-      .subscribe((defaults) => {
-        if (!this.isMixerKitRequestCurrent(parentSerial, session, epoch)) {
-          return;
+    const run = this.loadMixerKit(parentSerial, context).pipe(
+      finalize(() => {
+        const current = this.mixerKitInFlight.get(context.serialKey);
+        if (current?.run === run) {
+          this.mixerKitInFlight.delete(context.serialKey);
+          this.syncMixerKitPending();
         }
-        if (!defaults?.length) {
-          return;
-        }
+      }),
+      shareReplay({ bufferSize: 1, refCount: false })
+    );
+    this.mixerKitInFlight.set(context.serialKey, { requestKey, serial: parentSerial, run });
+    this.syncMixerKitPending();
+    run.subscribe({
+      error: () =>
+        this.toast.warning('לא ניתן לאשר את זמינות הציוד הנלווה למיקסר. קודים שלא אומתו לא נוספו.')
+    });
+    return run;
+  }
 
-        const { byDefinition, byType } = groupMixerDefaultAccessories(defaults);
-        const definitionIds = new Set<number>();
-        for (const group of byDefinition) {
-          if (group.inventoryDefinitionId != null && group.inventoryDefinitionId > 0) {
-            definitionIds.add(group.inventoryDefinitionId);
+  private loadMixerKit(parentSerial: string, context: MixerKitRequestContext): Observable<void> {
+    return this.data
+      .getEquipmentDefaultAccessories(LoanedEquipmentType.Mixer, parentSerial, {
+        background: true,
+        propagateError: true
+      })
+      .pipe(
+        switchMap((defaults) => {
+          if (!this.mixerKitContextStillCurrent(context)) {
+            return of(undefined);
           }
-        }
-        for (const group of byType) {
-          const resolved = this.inventoryStore.definitionIdForType(group.type);
-          if (resolved != null && resolved > 0) {
-            definitionIds.add(resolved);
+          if (!defaults?.length) {
+            this.markMixerKitApplied(context);
+            return of(undefined);
           }
-        }
 
-        this.loadConfirmedAccessoryAvailability([...definitionIds], session).subscribe({
-          next: () => {
-            if (!this.isMixerKitRequestCurrent(parentSerial, session, epoch)) {
-              return;
+          const { byDefinition, byType } = groupMixerDefaultAccessories(defaults);
+          const definitionIds = new Set<number>();
+          for (const group of byDefinition) {
+            if (group.inventoryDefinitionId != null && group.inventoryDefinitionId > 0) {
+              definitionIds.add(group.inventoryDefinitionId);
             }
-            this.mergeConfirmedMixerKit(parentSerial, byDefinition, byType);
-          },
-          error: () => {
-            // Availability could not be confirmed. Do not insert kit serials.
           }
-        });
-      });
+          for (const group of byType) {
+            const resolved = this.inventoryStore.definitionIdForType(group.type);
+            if (resolved != null && resolved > 0) {
+              definitionIds.add(resolved);
+            }
+          }
+          const mixerDefinitionId = this.mixerDefinitionIdForSelectedSerial(parentSerial);
+          if (mixerDefinitionId != null) {
+            definitionIds.add(mixerDefinitionId);
+          }
+          if (definitionIds.size === 0) {
+            this.markMixerKitApplied(context);
+            return of(undefined);
+          }
+
+          return this.loadConfirmedAccessoryAvailability([...definitionIds], context).pipe(
+            tap(() => {
+              if (!this.mixerKitContextStillCurrent(context)) {
+                return;
+              }
+              this.rememberConfirmedKitAvailability([...definitionIds]);
+              this.mergeConfirmedMixerKit(parentSerial, byDefinition, byType);
+              this.markMixerKitApplied(context);
+              this.refreshAccessorySerialAvailability({ background: true });
+            }),
+            map(() => undefined)
+          );
+        })
+      );
   }
 
   private mergeConfirmedMixerKit(
@@ -2008,30 +2092,31 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
     if (addedAny) {
       this.notifyEquipmentListChanged();
-      this.refreshAccessorySerialAvailability();
       this.toast.success(`נוסף ציוד נלווה קבוע למיקסר #${mixerSerial}`);
     }
   }
 
-  /**
-   * Fetches live availability for kit definitions and stores it before merge.
-   * Errors propagate so the caller does not treat unknown codes as free.
-   */
-  private loadConfirmedAccessoryAvailability(definitionIds: number[], session: number): Observable<void> {
+  private loadConfirmedAccessoryAvailability(
+    definitionIds: number[],
+    context: MixerKitRequestContext
+  ): Observable<void> {
     const ids = [...new Set(definitionIds.filter((id) => id > 0))];
     if (ids.length === 0) {
       return of(undefined);
     }
     const excludeOrderId = this.editingId();
     return this.data
-      .getAccessorySerialAvailability({
-        dates: this.orderReservationDates(),
-        inventoryDefinitionIds: ids,
-        excludeOrderId: excludeOrderId ?? null
-      })
+      .getAccessorySerialAvailability(
+        {
+          dates: this.orderReservationDates(),
+          inventoryDefinitionIds: ids,
+          excludeOrderId: excludeOrderId ?? null
+        },
+        { background: true }
+      )
       .pipe(
         map((groups) => {
-          if (session !== this.mixerKitSession) {
+          if (!this.mixerKitContextStillCurrent(context)) {
             return;
           }
           const next = new Map(this.accessoryAvailabilityByDefinitionId());
@@ -2046,12 +2131,105 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       );
   }
 
-  private isMixerKitRequestCurrent(serial: string, session: number, epoch: number): boolean {
-    return (
-      session === this.mixerKitSession &&
-      (this.mixerKitEpochs.get(mixerSerialKey(serial)) ?? 0) === epoch &&
-      this.isMixerSerialSelected(serial)
+  private mixerKitRequestContext(serial: string): MixerKitRequestContext {
+    const serialKey = mixerSerialKey(serial);
+    return {
+      serialKey,
+      session: this.mixerKitSession,
+      epoch: this.mixerKitEpochs.get(serialKey) ?? 0,
+      excludeOrderId: this.editingId(),
+      reservationKey: this.orderReservationKey()
+    };
+  }
+
+  private mixerKitContextStillCurrent(started: MixerKitRequestContext): boolean {
+    return shouldApplyMixerKitResult({
+      started,
+      current: this.mixerKitRequestContext(started.serialKey),
+      mixerStillSelected: this.isMixerSerialSelected(started.serialKey),
+      availabilityConfirmed: true
+    });
+  }
+
+  private markMixerKitApplied(context: MixerKitRequestContext): void {
+    if (!this.mixerKitContextStillCurrent(context)) {
+      return;
+    }
+    this.mixerKitApplied.set(context.serialKey, mixerKitRequestKey(context));
+  }
+
+  private currentAvailabilityContextKey(): string {
+    return availabilityContextKey(this.mixerKitSession, this.editingId(), this.orderReservationKey());
+  }
+
+  private rememberConfirmedKitAvailability(definitionIds: number[]): void {
+    const key = this.currentAvailabilityContextKey();
+    if (this.confirmedKitAvailabilityKey !== key) {
+      this.confirmedKitAvailabilityKey = key;
+      this.confirmedKitDefinitionIds.clear();
+    }
+    for (const id of definitionIds) {
+      this.confirmedKitDefinitionIds.add(id);
+    }
+  }
+
+  private mixerDefinitionIdForSelectedSerial(serial: string): number | null {
+    for (let i = 0; i < this.equipmentList.length; i++) {
+      if (!this.isMixerEquipmentRow(i)) {
+        continue;
+      }
+      const selected = (this.selectedCodesControl(i).value ?? []) as string[];
+      if (!selected.some((code) => this.isSameSerialCode(code, serial))) {
+        continue;
+      }
+      const defId = Number(this.getRowGroup(i).get('inventoryDefinitionId')?.value);
+      return Number.isFinite(defId) && defId > 0 ? defId : null;
+    }
+    for (const line of this.accessoryDraftLines()) {
+      if (!this.isMixerInventoryDefinition(line.inventoryDefinitionId)) {
+        continue;
+      }
+      if (line.selectedCodes.some((code) => this.isSameSerialCode(code, serial))) {
+        return line.inventoryDefinitionId;
+      }
+    }
+    return null;
+  }
+
+  private syncMixerKitPending(): void {
+    const pending = [...this.mixerKitInFlight.values()].some((entry) =>
+      this.isMixerSerialSelected(entry.serial)
     );
+    this.mixerKitCheckPending.set(pending);
+  }
+
+  private selectedMixerKitRuns(): Observable<void>[] {
+    return [...this.mixerKitInFlight.values()]
+      .filter((entry) => this.isMixerSerialSelected(entry.serial))
+      .map((entry) => entry.run);
+  }
+
+  private recheckSelectedMixerKits(): void {
+    const serials = new Set<string>();
+    for (let i = 0; i < this.equipmentList.length; i++) {
+      if (!this.isMixerEquipmentRow(i)) {
+        continue;
+      }
+      for (const code of (this.selectedCodesControl(i).value ?? []) as string[]) {
+        serials.add(String(code));
+      }
+    }
+    for (const line of this.accessoryDraftLines()) {
+      if (!this.isMixerInventoryDefinition(line.inventoryDefinitionId)) {
+        continue;
+      }
+      for (const code of line.selectedCodes) {
+        serials.add(code);
+      }
+    }
+    for (const serial of serials) {
+      this.applyMixerDefaultAccessories(serial);
+    }
   }
 
   private isMixerInventoryDefinition(definitionId: number | null | undefined): boolean {
@@ -2105,6 +2283,8 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       return;
     }
     this.mixerKitEpochs.set(key, (this.mixerKitEpochs.get(key) ?? 0) + 1);
+    this.mixerKitApplied.delete(key);
+    this.syncMixerKitPending();
     for (let i = this.pendingPostCommitMixerCodes.length - 1; i >= 0; i--) {
       if (this.isSameSerialCode(this.pendingPostCommitMixerCodes[i] ?? '', serial)) {
         this.pendingPostCommitMixerCodes.splice(i, 1);
@@ -2198,6 +2378,12 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     this.mixerKitLedger = createMixerKitLedger();
     this.mixerKitEpochs.clear();
     this.pendingPostCommitMixerCodes.length = 0;
+    this.mixerKitInFlight.clear();
+    this.mixerKitApplied.clear();
+    this.confirmedKitAvailabilityKey = null;
+    this.confirmedKitDefinitionIds.clear();
+    this.lastReservationKey = '';
+    this.mixerKitCheckPending.set(false);
   }
 
   private mergeDefaultAccessoryCodesForDefinition(
@@ -4244,6 +4430,38 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   }
 
   private performSave(options: SaveOptions): void {
+    if (this.saveInFlight || this.mixerKitSaveDeferred) {
+      if (options.mode === 'manual') {
+        this.pendingManualSave = options;
+        this.pendingAutoSave = false;
+      } else {
+        this.pendingAutoSave = true;
+      }
+      return;
+    }
+
+    const pending = this.selectedMixerKitRuns();
+    if (pending.length === 0) {
+      this.beginSave(options);
+      return;
+    }
+
+    // Wait only for kit checks whose mixer is still selected. Editing stays enabled.
+    this.mixerKitSaveDeferred = true;
+    forkJoin(
+      pending.map((run) =>
+        run.pipe(
+          map(() => 'ok' as const),
+          catchError(() => of('failed' as const))
+        )
+      )
+    ).subscribe((results) => {
+      this.mixerKitSaveDeferred = false;
+      this.beginSave(options);
+    });
+  }
+
+  private beginSave(options: SaveOptions): void {
     // Gate before the async conflict check — that gap previously allowed overlapping PUTs.
     if (this.saveInFlight) {
       if (options.mode === 'manual') {
@@ -5861,46 +6079,77 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
 
   private orderReservationDates(): string[] {
     const dates = new Set<string>();
-    const bookingCount = this.isEdit() ? 1 : this.bookings.length;
-    for (let i = 0; i < bookingCount; i++) {
-      for (const shift of this.selectedShiftRows(i)) {
-        if (shift.orderDate) {
-          dates.add(shift.orderDate);
-        }
+    for (const part of this.orderReservationKey().split(',')) {
+      const date = part.split('|')[0];
+      if (date) {
+        dates.add(date);
       }
     }
     return [...dates].sort();
   }
 
+  /** Dates and shifts that availability results are valid for. */
+  private orderReservationKey(): string {
+    const bookingCount = this.isEdit() ? 1 : this.bookings.length;
+    const parts: string[] = [];
+    for (let i = 0; i < bookingCount; i++) {
+      for (const shift of this.selectedShiftRows(i)) {
+        if (shift.orderDate) {
+          parts.push(`${shift.orderDate}|${String(shift.timeSlot)}`);
+        }
+      }
+    }
+    parts.sort();
+    return parts.join(',');
+  }
+
   private wireAccessorySerialAvailability(): void {
     this.availabilityFetchTrigger$
       .pipe(debounceTime(200), takeUntilDestroyed(this.destroyRef))
-      .subscribe(() => this.refreshAccessorySerialAvailability());
+      .subscribe(() => {
+        const reservationKey = this.orderReservationKey();
+        const reservationChanged =
+          this.lastReservationKey.length > 0 && this.lastReservationKey !== reservationKey;
+        this.lastReservationKey = reservationKey;
+        if (reservationChanged) {
+          this.recheckSelectedMixerKits();
+        }
+        this.refreshAccessorySerialAvailability();
+      });
 
     this.accessoryAvailabilityRefresh$
       .pipe(
         // Coalesce rapid post-commit / shift-change refreshes; catalog fallback keeps dropdowns usable.
         debounceTime(200),
-        switchMap(() => this.fetchAccessorySerialAvailability$()),
+        switchMap((background) => this.fetchAccessorySerialAvailability$(background)),
         takeUntilDestroyed(this.destroyRef)
       )
       .subscribe((map) => this.accessoryAvailabilityByDefinitionId.set(map));
   }
 
-  private refreshAccessorySerialAvailability(): void {
+  private refreshAccessorySerialAvailability(options?: { background?: boolean }): void {
     // Invalidate in-flight responses immediately (before debounce) so a stale
     // excludeOrderId=null result cannot overwrite the map after create.
     this.accessoryAvailabilityFetchGeneration++;
-    this.accessoryAvailabilityRefresh$.next();
+    this.accessoryAvailabilityRefresh$.next(options?.background === true);
   }
 
   /**
-   * Live serial availability for every catalog row currently on the form.
+   * Live serial availability for catalog rows currently on the form.
+   * Definitions confirmed by the current mixer-kit load are not requested again.
    * Skips (without clearing cache) when definition ids are briefly empty mid-rebuild
    * after returning from the board / restoring a draft.
    */
-  private fetchAccessorySerialAvailability$(): Observable<Map<number, AccessorySerialOptionDto[]>> {
-    const definitionIds = this.collectFormInventoryDefinitionIds();
+  private fetchAccessorySerialAvailability$(
+    background = false
+  ): Observable<Map<number, AccessorySerialOptionDto[]>> {
+    const formIds = this.collectFormInventoryDefinitionIds();
+    const definitionIds = definitionIdsMissingAvailability(
+      formIds,
+      this.confirmedKitDefinitionIds,
+      this.confirmedKitAvailabilityKey,
+      this.currentAvailabilityContextKey()
+    );
     if (definitionIds.length === 0) {
       this.accessoryAvailabilityLoading.set(false);
       return EMPTY;
@@ -5909,25 +6158,31 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     const dates = this.orderReservationDates();
     const excludeOrderId = this.editingId();
     const generation = this.accessoryAvailabilityFetchGeneration;
+    const replacingForm = definitionIds.length === formIds.length;
     // Avoid a global loading flash when the cache already covers the form — optimistic
     // commits can keep using catalog/live fallbacks while this refreshes in the background.
     const cache = this.accessoryAvailabilityByDefinitionId();
     const needsLoadingIndicator = definitionIds.some((id) => !cache.has(id));
-    if (needsLoadingIndicator) {
+    if (needsLoadingIndicator && !background) {
       this.accessoryAvailabilityLoading.set(true);
     }
     return this.data
-      .getAccessorySerialAvailability({
-        dates,
-        inventoryDefinitionIds: definitionIds,
-        excludeOrderId: excludeOrderId ?? null
-      })
+      .getAccessorySerialAvailability(
+        {
+          dates,
+          inventoryDefinitionIds: definitionIds,
+          excludeOrderId: excludeOrderId ?? null
+        },
+        { background }
+      )
       .pipe(
         map((groups) => {
           if (generation !== this.accessoryAvailabilityFetchGeneration) {
             return null;
           }
-          const next = new Map<number, AccessorySerialOptionDto[]>();
+          const next = replacingForm
+            ? new Map<number, AccessorySerialOptionDto[]>()
+            : new Map(this.accessoryAvailabilityByDefinitionId());
           for (const group of groups ?? []) {
             const id = group.inventoryDefinitionId;
             if (id != null && id > 0) {

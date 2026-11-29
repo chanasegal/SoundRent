@@ -1190,7 +1190,8 @@ export class DataService {
   }
 
   getAccessorySerialAvailability(
-    request: AccessorySerialAvailabilityRequestDto
+    request: AccessorySerialAvailabilityRequestDto,
+    options?: { background?: boolean }
   ): Observable<AccessorySerialAvailabilityGroupDto[]> {
     const payload = {
       excludeOrderId: request.excludeOrderId ?? null,
@@ -1200,7 +1201,8 @@ export class DataService {
     // Do not coerce HTTP failures to [] — callers preserve the last good cache instead.
     return this.http.post<AccessorySerialAvailabilityGroupDto[]>(
       `${this.inventoryDefinitionsBase}/availability`,
-      payload
+      payload,
+      options?.background ? { context: new HttpContext().set(SKIP_GLOBAL_LOADING, true) } : undefined
     );
   }
 
@@ -1369,16 +1371,23 @@ export class DataService {
 
   getEquipmentDefaultAccessories(
     parentEquipmentType: LoanedEquipmentType,
-    parentSerialCode: string
+    parentSerialCode: string,
+    options?: { background?: boolean; propagateError?: boolean }
   ): Observable<EquipmentDefaultAccessoryDto[]> {
     const params = new HttpParams()
       .set('parentEquipmentType', parentEquipmentType)
       .set('parentSerialCode', parentSerialCode.trim())
       .set('_', String(Date.now()));
     return this.http
-      .get<EquipmentDefaultAccessoryDto[]>(this.equipmentDefaultAccessoriesBase, { params })
+      .get<EquipmentDefaultAccessoryDto[]>(this.equipmentDefaultAccessoriesBase, {
+        params,
+        context: options?.background ? new HttpContext().set(SKIP_GLOBAL_LOADING, true) : undefined
+      })
       .pipe(
         catchError((err) => {
+          if (options?.propagateError) {
+            return throwError(() => err);
+          }
           this.notifyHttpError(err);
           return of([]);
         })
