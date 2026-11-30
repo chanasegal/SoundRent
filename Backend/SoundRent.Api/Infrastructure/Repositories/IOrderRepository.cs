@@ -113,7 +113,8 @@ public interface IOrderRepository
     /// </summary>
     Task<List<Order>> GetQuickLoansAsync(
         SystemType? systemType = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        bool requireOutstandingAssignedCode = false);
 
     Task<List<ActiveOneTimeAccessoryLoanDto>> GetActiveOneTimeAccessoryLoansAsync(
         CancellationToken cancellationToken = default);

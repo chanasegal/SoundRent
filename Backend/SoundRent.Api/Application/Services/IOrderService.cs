@@ -59,6 +59,7 @@ public interface IOrderService
 
     Task<List<OrderDto>> GetQuickLoansAsync(
         SystemType? systemType = null,
+        bool requireOutstandingAssignedCode = false,
         CancellationToken cancellationToken = default);
 
     Task<List<ActiveOneTimeAccessoryLoanDto>> GetActiveOneTimeAccessoryLoansAsync(

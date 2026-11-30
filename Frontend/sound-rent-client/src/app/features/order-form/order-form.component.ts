@@ -132,6 +132,7 @@ import {
   outstandingQuantity,
   serialWasReturnInspected
 } from '../../core/utils/order-active-loans';
+import { shouldWarnUnsetPaymentStatus } from '../../core/utils/payment-status-warning';
 import {
   isQuantityCodeShortage,
   QuantityCodeShortage,
@@ -3386,7 +3387,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   /** After acknowledging missing codes, continue to payment warning (if needed) or proceed. */
   protected proceedDespiteSoftSaveWarnings(): void {
     this.softSaveWarnings.set(null);
-    if (this.isPaymentStatusUnset()) {
+    if (this.shouldWarnUnsetPayment()) {
       this.paymentStatusWarningOpen.set(true);
       return;
     }
@@ -3427,8 +3428,24 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     return mismatches;
   }
 
-  private isPaymentStatusUnset(): boolean {
-    return (this.form.controls['paymentStatus'].value as PaymentStatus) === 'none';
+  /** Selected codes on committed rows and drafts, including mixer-kit accessories. */
+  private assignedEquipmentCodeGroups(): (readonly (string | null | undefined)[])[] {
+    const groups: (readonly (string | null | undefined)[])[] = [];
+    for (let i = 0; i < this.equipmentList.length; i++) {
+      groups.push((this.getRowGroup(i).get('selectedCodes')?.value as string[] | null) ?? []);
+    }
+    for (const line of this.accessoryDraftLines()) {
+      groups.push(line.selectedCodes);
+    }
+    return groups;
+  }
+
+  /** Payment dialog only after at least one real assigned serial/code. */
+  private shouldWarnUnsetPayment(): boolean {
+    return shouldWarnUnsetPaymentStatus(
+      this.form.controls['paymentStatus'].value as PaymentStatus,
+      this.assignedEquipmentCodeGroups()
+    );
   }
 
   /** Soft warnings for missing/short equipment serial codes only (payment is a separate dialog). */
@@ -3441,13 +3458,14 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   }
 
   private hasPendingSoftWarnings(): boolean {
-    return this.collectCodeQuantityWarnings().length > 0 || this.isPaymentStatusUnset();
+    return this.collectCodeQuantityWarnings().length > 0 || this.shouldWarnUnsetPayment();
   }
 
   /**
    * Soft gate for intentional save/exit: code-quantity mismatch and unset payment status
    * are checked independently and shown as separate dialogs (codes first, then payment).
-   * Silent auto-save / unload paths skip the modals.
+   * Payment is warned only when at least one real equipment code is assigned.
+   * Silent auto-save / unload paths never call this.
    */
   private confirmSoftSaveWarningsOrProceed(onProceed: () => void, onCancel?: () => void): void {
     if (this.documentUnloading) {
@@ -3455,7 +3473,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
       return;
     }
     const codeWarnings = this.collectCodeQuantityWarnings();
-    const paymentUnset = this.isPaymentStatusUnset();
+    const paymentUnset = this.shouldWarnUnsetPayment();
     if (codeWarnings.length === 0 && !paymentUnset) {
       onProceed();
       return;

@@ -458,19 +458,23 @@ public class OrderRepository : IOrderRepository
     }
 
     /// <summary>
-    /// Active accessory loans: standalone (no board equipment) and weekly bookings
+    /// Outstanding accessory loans: standalone (no board equipment) and weekly bookings
     /// that still have outstanding <see cref="OrderLoanedEquipment"/> lines.
+    /// Outstanding = unreturned assigned codes, or a quantity-only shortfall.
+    /// Ordered qty above issued codes must not keep the loan active.
+    /// When <paramref name="requireOutstandingAssignedCode"/> is set (Active Loans only),
+    /// an order qualifies only if it still has a real assigned serial out. The order is
+    /// still returned with every loaned line.
     /// Callers that need accessory-only rows filter with <c>!Equipments.Any()</c> / empty equipment ids.
     /// For <see cref="SystemType.Sound"/>, accessory-only loans (saved under <see cref="SystemType.Tools"/>
     /// by השאלת אביזרים) are included as well, so the weekly-system loans list shows them.
     /// </summary>
     public async Task<List<Order>> GetQuickLoansAsync(
         SystemType? systemType = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool requireOutstandingAssignedCode = false)
     {
         // Phase 1: ids only — avoids holding a wide split-query stream open while filtering.
-        // Outstanding = unreturned assigned codes, OR quantity-only shortfall.
-        // Ordered qty above issued codes must not keep the loan active.
         var query = LiveOrders.AsNoTracking()
             .Where(o =>
                 !o.IsCancelled
@@ -479,6 +483,11 @@ public class OrderRepository : IOrderRepository
                     && (le.Notes.Any(n => !n.IsReturned && n.Content != null && n.Content != "")
                         || (!le.Notes.Any(n => n.Content != null && n.Content != "")
                             && le.ReturnedQuantity < le.Quantity))));
+
+        if (requireOutstandingAssignedCode)
+        {
+            query = query.Where(AssignedEquipmentCode.HasOutstandingAssignedCode);
+        }
 
         if (systemType == SystemType.Sound)
         {

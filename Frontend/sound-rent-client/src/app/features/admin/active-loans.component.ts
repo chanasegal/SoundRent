@@ -824,7 +824,7 @@ export class ActiveLoansComponent implements OnInit {
     // Always refresh from server so lookups see the latest active loans.
     this.quickReturnSearching.set(true);
     this.data
-      .getQuickLoans()
+      .getQuickLoans({ requireOutstandingAssignedCode: true })
       .pipe(finalize(() => this.quickReturnSearching.set(false)))
       .subscribe((orders) => {
         console.log('[QuickReturn] raw orders from getQuickLoans', orders);
@@ -1397,6 +1397,8 @@ export class ActiveLoansComponent implements OnInit {
   }
 
   private buildActiveLoanRows(orders: OrderDto[]): ActiveLoanRow[] {
+    // This page requests only orders with an outstanding assigned code.
+    // A qualifying order is shown in full, including lines that have no code.
     const rows: ActiveLoanRow[] = [];
     for (const order of orders) {
       if (order.isReturnProcessed || order.isCancelled) {
@@ -1590,7 +1592,7 @@ export class ActiveLoansComponent implements OnInit {
   private loadActiveLoans(): void {
     this.activeLoading.set(true);
     forkJoin({
-      orders: this.data.getQuickLoans(),
+      orders: this.data.getQuickLoans({ requireOutstandingAssignedCode: true }),
       unreturned: this.data.getUnreturnedItems()
     })
       .pipe(finalize(() => this.activeLoading.set(false)))

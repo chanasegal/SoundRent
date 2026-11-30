@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using SoundRent.Api.Application;
 using SoundRent.Api.Application.DTOs;
 using SoundRent.Api.Application.Exceptions;
 using SoundRent.Api.Application.Mapping;
@@ -383,9 +384,13 @@ public class OrderService : IOrderService
 
     public async Task<List<OrderDto>> GetQuickLoansAsync(
         SystemType? systemType = null,
+        bool requireOutstandingAssignedCode = false,
         CancellationToken cancellationToken = default)
     {
-        var orders = await _orderRepository.GetQuickLoansAsync(systemType, cancellationToken);
+        var orders = await _orderRepository.GetQuickLoansAsync(
+            systemType,
+            cancellationToken,
+            requireOutstandingAssignedCode);
         foreach (var order in orders)
         {
             NormalizeQuickLoanReadModelForReturnState(order);
@@ -1465,7 +1470,7 @@ public class OrderService : IOrderService
     {
         return (line.Notes ?? [])
             .Select(n => (n.Content ?? string.Empty).Trim())
-            .Where(c => c.Length > 0)
+            .Where(AssignedEquipmentCode.IsAssigned)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 

@@ -1,12 +1,17 @@
 import { OrderDto, OrderLoanedEquipmentDto } from '../models/order.model';
 
+/** True when the value is a real assigned serial/code: non-empty after trim. */
+export function isAssignedEquipmentCode(value: string | null | undefined): boolean {
+  return (value ?? '').trim().length > 0;
+}
+
 /** Non-empty serial codes currently assigned on a loaned line (actual units taken). */
 export function assignedSerialCodesOnLine(
   line: Pick<OrderLoanedEquipmentDto, 'notes'>
 ): string[] {
   return (line.notes ?? [])
     .map((n) => (n.content ?? '').trim())
-    .filter((c) => c.length > 0);
+    .filter((c) => isAssignedEquipmentCode(c));
 }
 
 /**

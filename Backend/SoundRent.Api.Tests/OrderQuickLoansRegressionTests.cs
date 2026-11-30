@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using SoundRent.Api.Application;
 using SoundRent.Api.Application.Services;
 using SoundRent.Api.Domain.Entities;
 using SoundRent.Api.Domain.Enums;
@@ -269,6 +270,196 @@ public class OrderQuickLoansRegressionTests
         Assert.DoesNotContain("ACC-1", match.MissingSerialCodes);
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("0", true)]
+    [InlineData(" MX-1 ", true)]
+    public void IsAssigned_CountsOnlyNonEmptySerialCodes(string? content, bool expected)
+    {
+        Assert.Equal(expected, AssignedEquipmentCode.IsAssigned(content));
+    }
+
+    [Fact]
+    public async Task GetQuickLoansAsync_ExcludesOrdersWithoutAnAssignedCode()
+    {
+        await using var harness = await CreateSqliteHarnessAsync();
+        var db = harness.Db;
+
+        db.EquipmentDefinitions.Add(new EquipmentDefinition
+        {
+            Id = "mixer-col",
+            DisplayName = "Mixer",
+            Category = "Sound",
+            SystemType = SystemType.Sound
+        });
+
+        var equipmentRowsNoCodes = CreateLoanOrder(
+            801,
+            QuantityLine(8011, "Speaker", 2, notes:
+            [
+                new LoanedEquipmentNote { Ordinal = 0, Content = "" },
+                new LoanedEquipmentNote { Ordinal = 1, Content = null },
+                new LoanedEquipmentNote { Ordinal = 2, Content = "   " }
+            ]));
+        equipmentRowsNoCodes.Equipments.Add(new OrderEquipment { EquipmentDefinitionId = "mixer-col" });
+
+        db.Orders.AddRange(
+            equipmentRowsNoCodes,
+            CreateLoanOrder(802, QuantityLine(8021, "Cable", 4)),
+            CreateLoanOrder(803),
+            CreateLoanOrder(804, QuantityLine(8041, "Stand", 1, "   ")));
+
+        await db.SaveChangesAsync();
+
+        var repository = new OrderRepository(db);
+        var activeLoanIds = (await ActiveLoans(repository)).Select(o => o.Id).Order();
+        Assert.Empty(activeLoanIds);
+
+        // Shared endpoint default: quantity-only and whitespace-only loans stay visible
+        // for the tools list, recent quick loans, and the equipment-slot merge.
+        var sharedIds = (await repository.GetQuickLoansAsync(SystemType.Sound)).Select(o => o.Id).Order();
+        Assert.Equal([801, 802, 804], sharedIds);
+    }
+
+    [Fact]
+    public async Task GetQuickLoansAsync_IncludesOrder_WhenOneCodeIsAssigned()
+    {
+        await using var harness = await CreateSqliteHarnessAsync();
+        var db = harness.Db;
+
+        db.Orders.Add(CreateLoanOrder(811, QuantityLine(8111, "Mixer", 1, "MX-7")));
+        await db.SaveChangesAsync();
+
+        var repository = new OrderRepository(db);
+        var match = Assert.Single(await ActiveLoans(repository));
+        Assert.Equal(811, match.Id);
+        Assert.Equal(811, Assert.Single(await repository.GetQuickLoansAsync(SystemType.Sound)).Id);
+        var line = Assert.Single(match.LoanedEquipments);
+        Assert.Equal("MX-7", Assert.Single(line.Notes).Content);
+    }
+
+    [Fact]
+    public async Task GetQuickLoansAsync_IncludesWholeOrder_WhenOnlyOneRowHasACode()
+    {
+        await using var harness = await CreateSqliteHarnessAsync();
+        var db = harness.Db;
+
+        db.Orders.Add(CreateLoanOrder(
+            821,
+            QuantityLine(8211, "Mixer", 1, "MX-7"),
+            QuantityLine(8212, "Speaker", 3),
+            QuantityLine(8213, "Cable", 2, notes:
+            [
+                new LoanedEquipmentNote { Ordinal = 0, Content = "" }
+            ])));
+        await db.SaveChangesAsync();
+
+        var repository = new OrderRepository(db);
+        var match = Assert.Single(await ActiveLoans(repository));
+        Assert.Equal(821, match.Id);
+        var shared = Assert.Single(await repository.GetQuickLoansAsync(SystemType.Sound));
+        Assert.Equal([8211, 8212, 8213], shared.LoanedEquipments.Select(le => le.Id).Order());
+        Assert.Equal([8211, 8212, 8213], match.LoanedEquipments.Select(le => le.Id).Order());
+        Assert.Contains(match.LoanedEquipments, le => le.Id == 8212 && le.Quantity == 3 && !le.Notes.Any());
+        Assert.Contains(match.LoanedEquipments, le => le.Notes.Any(n => n.Content == "MX-7"));
+    }
+
+    [Fact]
+    public async Task GetQuickLoansAsync_ExcludesOrder_WhenAllAssignedCodesAreRemoved()
+    {
+        await using var harness = await CreateSqliteHarnessAsync();
+        var db = harness.Db;
+
+        var coded = QuantityLine(8311, "Mixer", 1, "MX-7");
+        db.Orders.Add(CreateLoanOrder(831, coded, QuantityLine(8312, "Speaker", 2)));
+        await db.SaveChangesAsync();
+
+        var repository = new OrderRepository(db);
+        Assert.Equal(831, Assert.Single(await ActiveLoans(repository)).Id);
+
+        coded.Notes.Single().Content = "";
+        await db.SaveChangesAsync();
+
+        Assert.Empty(await ActiveLoans(repository));
+        // The quantity-only line remains, so the shared endpoint still returns the order.
+        Assert.Equal(831, Assert.Single(await repository.GetQuickLoansAsync(SystemType.Sound)).Id);
+    }
+
+    [Fact]
+    public async Task GetQuickLoansAsync_ExcludesOrder_WhenEveryAssignedCodeIsReturned()
+    {
+        await using var harness = await CreateSqliteHarnessAsync();
+        var db = harness.Db;
+
+        db.Orders.Add(CreateLoanOrder(
+            841,
+            QuantityLine(8411, "Mixer", 1, "MX-7", returned: true),
+            QuantityLine(8412, "Speaker", 2)));
+        await db.SaveChangesAsync();
+
+        var repository = new OrderRepository(db);
+        Assert.Empty(await ActiveLoans(repository));
+        Assert.Equal(841, Assert.Single(await repository.GetQuickLoansAsync(SystemType.Sound)).Id);
+    }
+
+    private static Task<List<Order>> ActiveLoans(OrderRepository repository) =>
+        repository.GetQuickLoansAsync(SystemType.Sound, requireOutstandingAssignedCode: true);
+
+    private static Order CreateLoanOrder(int id, params OrderLoanedEquipment[] lines)
+    {
+        return new Order
+        {
+            Id = id,
+            CustomerName = $"Borrower {id}",
+            Phone = "0501111111",
+            SystemType = SystemType.Sound,
+            Shifts =
+            [
+                new OrderShift { OrderDate = new DateOnly(2026, 11, 1), TimeSlot = TimeSlot.Morning }
+            ],
+            LoanedEquipments = lines.ToList()
+        };
+    }
+
+    private static OrderLoanedEquipment QuantityLine(
+        int id,
+        string name,
+        int quantity,
+        string? code = null,
+        bool returned = false,
+        LoanedEquipmentNote[]? notes = null)
+    {
+        var line = new OrderLoanedEquipment
+        {
+            Id = id,
+            IsCustomItem = true,
+            CustomItemName = name,
+            Quantity = quantity,
+            ReturnedQuantity = 0
+        };
+
+        if (notes != null)
+        {
+            foreach (var note in notes)
+            {
+                line.Notes.Add(note);
+            }
+        }
+        else if (code != null)
+        {
+            line.Notes.Add(new LoanedEquipmentNote
+            {
+                Ordinal = 0,
+                Content = code,
+                IsReturned = returned
+            });
+        }
+
+        return line;
+    }
+
     private static Order CreateOutstandingLoan(
         int id,
         SystemType systemType,
@@ -292,7 +483,16 @@ public class OrderQuickLoansRegressionTests
                     IsCustomItem = true,
                     CustomItemName = "Cable",
                     Quantity = 1,
-                    ReturnedQuantity = 0
+                    ReturnedQuantity = 0,
+                    Notes =
+                    [
+                        new LoanedEquipmentNote
+                        {
+                            Ordinal = 0,
+                            Content = $"CABLE-{id}",
+                            IsReturned = false
+                        }
+                    ]
                 }
             ]
         };

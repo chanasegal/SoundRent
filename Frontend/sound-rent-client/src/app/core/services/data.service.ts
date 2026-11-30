@@ -270,9 +270,18 @@ export class DataService {
     );
   }
 
-  getQuickLoans(): Observable<OrderDto[]> {
+  /**
+   * Outstanding accessory loans. Active Loans passes
+   * `requireOutstandingAssignedCode` so quantity-only orders stay on the other screens
+   * that share this endpoint.
+   */
+  getQuickLoans(options?: { requireOutstandingAssignedCode?: boolean }): Observable<OrderDto[]> {
+    let params = this.withSystemType();
+    if (options?.requireOutstandingAssignedCode) {
+      params = params.set('requireOutstandingAssignedCode', 'true');
+    }
     return this.http.get<OrderDto[]>(`${this.ordersBase}/quick-loans`, {
-      params: this.withSystemType()
+      params
     }).pipe(
       catchError((err) => {
         this.notifyHttpError(err);

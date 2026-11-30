@@ -186,16 +186,20 @@ public class OrdersController : ControllerBase
     }
 
     /// <summary>
-    /// Active accessory loans with outstanding quantity — standalone quick loans and
-    /// weekly-schedule bookings that still have accessories out.
+    /// Outstanding accessory loans — standalone quick loans and weekly-schedule bookings.
+    /// Includes quantity-only lines. Pass <c>requireOutstandingAssignedCode</c> for the
+    /// Active Loans page, which lists only orders that still have an assigned serial out.
+    /// A qualifying order is returned with every loaned line.
     /// </summary>
     [HttpGet("quick-loans")]
     public async Task<ActionResult<List<OrderDto>>> GetQuickLoans(
         [FromQuery] SystemType? systemType,
+        [FromQuery] bool requireOutstandingAssignedCode,
         CancellationToken cancellationToken)
     {
         var orders = await _orderService.GetQuickLoansAsync(
             systemType ?? SystemType.Tools,
+            requireOutstandingAssignedCode,
             cancellationToken);
         return Ok(orders);
     }
