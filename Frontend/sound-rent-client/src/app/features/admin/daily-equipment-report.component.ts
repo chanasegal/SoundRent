@@ -13,8 +13,8 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
-import { RouterLink, RouterStateSnapshot } from '@angular/router';
-import { catchError, finalize, Observable, of } from 'rxjs';
+import { RouterLink } from '@angular/router';
+import { catchError, finalize, of } from 'rxjs';
 
 import {
   AccessorySerialAvailabilityGroupDto,
@@ -148,7 +148,6 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
   protected readonly quantityMismatchWarnings = signal<QuantityCodeShortage[] | null>(null);
   private quantityMismatchPendingAction: (() => void) | null = null;
   private quantityMismatchCancelAction: (() => void) | null = null;
-  private bypassQuantityDeactivateGuard = false;
 
   /** Pending accessory rowKey for the remove confirmation modal; `null` when closed. */
   protected readonly removeAccessoryConfirmRowKey = signal<string | null>(null);
@@ -376,17 +375,6 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
     action?.();
   }
 
-  private confirmQuantityMatchOrProceed(onProceed: () => void, onCancel?: () => void): void {
-    const mismatches = this.findQuantityShortages();
-    if (mismatches.length === 0) {
-      onProceed();
-      return;
-    }
-    this.quantityMismatchPendingAction = onProceed;
-    this.quantityMismatchCancelAction = onCancel ?? null;
-    this.quantityMismatchWarnings.set(mismatches);
-  }
-
   private confirmRowQuantityOrProceed(
     row: CustomerAccessoryLine,
     codes: string[],
@@ -408,77 +396,12 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
     this.quantityMismatchWarnings.set([shortage]);
   }
 
-  /** Outbound (and pending) rows where assigned codes are fewer than requested quantity. */
-  private findQuantityShortages(): QuantityCodeShortage[] {
-    const report = this.report();
-    if (!report) {
-      return [];
-    }
-
-    const rows: CustomerAccessoryLine[] = [];
-    for (const customer of report.outbound.customers) {
-      rows.push(...this.displayAccessoryRows(customer));
-    }
-
-    const shortages: QuantityCodeShortage[] = [];
-    const seen = new Set<string>();
-    for (const row of rows) {
-      if (row.isCustomItem && row.inventoryDefinitionId == null) {
-        continue;
-      }
-      const actual = this.accessoryFilledCodesCount(row);
-      const requested = this.displayAccessoryQuantity(row);
-      if (!isQuantityCodeShortage(actual, requested)) {
-        continue;
-      }
-      const key = `${row.rowKey}|${actual}|${requested}`;
-      if (seen.has(key)) {
-        continue;
-      }
-      seen.add(key);
-      shortages.push({
-        itemName: row.label.trim() || 'פריט',
-        actualCount: actual,
-        requestedCount: requested
-      });
-    }
-    return shortages;
-  }
-
-  canDeactivate(nextState?: RouterStateSnapshot): Observable<boolean> | boolean {
-    if (this.bypassQuantityDeactivateGuard) {
-      return true;
-    }
-    // Order-number links open the order form; skip the missing-codes warning for that path only.
-    if (nextState && this.isOrderFormNavigation(nextState.url)) {
-      return true;
-    }
-    if (this.quantityMismatchWarnings() != null) {
-      return false;
-    }
-    const mismatches = this.findQuantityShortages();
-    if (mismatches.length === 0) {
-      return true;
-    }
-    return new Observable<boolean>((subscriber) => {
-      this.confirmQuantityMatchOrProceed(
-        () => {
-          this.bypassQuantityDeactivateGuard = true;
-          subscriber.next(true);
-          subscriber.complete();
-        },
-        () => {
-          subscriber.next(false);
-          subscriber.complete();
-        }
-      );
-    });
-  }
-
-  /** True when leaving for an existing order form (`/orders/:id`), not create or other admin pages. */
-  private isOrderFormNavigation(url: string): boolean {
-    const path = url.split('?')[0] ?? url;
-    return /^\/orders\/\d+$/.test(path);
+  /**
+   * Leaving this page never shows the code-quantity mismatch warning.
+   * That warning stays on the order form save/exit flow only.
+   */
+  canDeactivate(): boolean {
+    return true;
   }
 
   protected getDraftQuantity(row: CustomerAccessoryLine): number {
