@@ -13,7 +13,7 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
-import { RouterLink } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
 import { catchError, finalize, of } from 'rxjs';
 
 import {
@@ -36,6 +36,12 @@ import {
   OrderShiftDto
 } from '../../core/models/order.model';
 import { DataService } from '../../core/services/data.service';
+import {
+  EQUIPMENT_REPORT_ORDER_SOURCE,
+  EQUIPMENT_REPORT_RETURN_STATE_KEY,
+  EquipmentReportNavigationService,
+  EquipmentReportReturnContext
+} from '../../core/services/equipment-report-navigation.service';
 import { WorkspaceUiService } from '../../core/services/workspace-ui.service';
 import { EquipmentDefinitionsStore } from '../../core/services/equipment-definitions.store';
 import { InventoryDefinitionsStore } from '../../core/services/inventory-definitions.store';
@@ -131,6 +137,8 @@ const EMPTY_RETURNS_CUSTOMERS_MSG = 'אין הזמנות להחזרה בתארי
 })
 export class DailyEquipmentReportComponent implements OnInit, CanComponentDeactivate {
   private readonly data = inject(DataService);
+  private readonly router = inject(Router);
+  private readonly reportNav = inject(EquipmentReportNavigationService);
   private readonly ordersSync = inject(OrdersSyncService);
   private readonly exportSvc = inject(ExportService);
   private readonly toast = inject(ToastService);
@@ -143,6 +151,17 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
   private readonly document = inject(DOCUMENT);
   private readonly cdr = inject(ChangeDetectorRef);
   private readonly injector = inject(Injector);
+
+  /**
+   * Set only when this visit is a return from an order opened on the report.
+   * Cleared after the fresh orders and catalog have both been painted.
+   */
+  private returnScroll: EquipmentReportReturnContext | null = null;
+  /** Date being restored. Same-date control echoes must not cancel the pending scroll. */
+  private returnScrollIso: string | null = null;
+  private returnScrollToken = 0;
+  private ordersReadyForReturn = false;
+  private inventoryReadyForReturn = false;
 
   /** Soft warning when codes < quantity; `null` when the modal is closed. */
   protected readonly quantityMismatchWarnings = signal<QuantityCodeShortage[] | null>(null);
@@ -203,6 +222,10 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
   });
 
   protected readonly selectedIso = computed(() => this.hebrewPartsToIso(this.hebrewYearSig(), this.hebrewMonthSig(), this.hebrewDaySig()));
+  protected readonly orderFormLinkQuery = computed(() => ({
+    from: EQUIPMENT_REPORT_ORDER_SOURCE,
+    reportDate: this.selectedIso() ?? ''
+  }));
   protected readonly selectedDateLabel = computed(() => {
     const iso = this.selectedIso();
     if (!iso) {
@@ -230,9 +253,25 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
     return this.buildReport(iso, this.orders());
   });
 
+  constructor() {
+    if (!this.isEquipmentReportReturn()) {
+      return;
+    }
+    const context = this.reportNav.take();
+    if (!context) {
+      return;
+    }
+    this.returnScroll = context;
+    this.returnScrollIso = context.selectedIso;
+    this.restoreReportDate(context.selectedIso);
+  }
+
   ngOnInit(): void {
+    this.destroyRef.onDestroy(() => {
+      this.returnScrollToken++;
+    });
     this.equipmentSlots.load().subscribe();
-    this.inventoryStore.load({ force: true }).subscribe();
+    this.inventoryStore.load({ force: true }).subscribe(() => this.onReturnDataReady('inventory'));
     this.wireDateForm();
     this.loadOrders();
     this.ordersSync.orderChanged$
@@ -273,6 +312,26 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
 
   protected refresh(): void {
     this.loadOrders();
+  }
+
+  protected reportOrderAnchor(section: string, orderId: number, extra?: string): string {
+    return extra ? `${section}-${orderId}-${extra}` : `${section}-${orderId}`;
+  }
+
+  /** Remember the report date and the clicked order's place on screen before leaving. */
+  protected rememberReportOrderNavigation(event: Event, orderId: number): void {
+    const iso = this.selectedIso();
+    if (!iso || !Number.isFinite(orderId)) {
+      return;
+    }
+    const el = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    this.reportNav.remember({
+      selectedIso: iso,
+      orderId,
+      anchorKey: el?.getAttribute('data-report-order-anchor') ?? '',
+      scrollY: this.pageScrollTop(),
+      anchorViewportTop: el?.getBoundingClientRect().top ?? 0
+    });
   }
 
   protected formatPhone(phone: string): string {
@@ -2179,6 +2238,7 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
     );
 
     hebrewYear.valueChanges.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((year) => {
+      this.clearReturnScrollIfDateChanged();
       this.syncHebrewSignals(Number(year), Number(hebrewMonth.value), Number(hebrewDay.value));
       this.ensureYearInOptions(Number(year));
       this.normalizeHebrewSelection();
@@ -2188,6 +2248,7 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
     });
 
     hebrewMonth.valueChanges.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((month) => {
+      this.clearReturnScrollIfDateChanged();
       this.syncHebrewSignals(Number(hebrewYear.value), Number(month), Number(hebrewDay.value));
       this.normalizeHebrewSelection();
       this.openSerialDropdownKey.set(null);
@@ -2196,6 +2257,7 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
     });
 
     hebrewDay.valueChanges.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((day) => {
+      this.clearReturnScrollIfDateChanged();
       this.syncHebrewSignals(Number(hebrewYear.value), Number(hebrewMonth.value), Number(day));
       this.openSerialDropdownKey.set(null);
       this.closeAddAccessory();
@@ -2298,8 +2360,164 @@ export class DailyEquipmentReportComponent implements OnInit, CanComponentDeacti
           this.pendingAccessoryRows.set([]);
           this.closeAddAccessory();
           this.openSerialDropdownKey.set(null);
+          this.onReturnDataReady('orders');
         }
       });
+  }
+
+  private isEquipmentReportReturn(): boolean {
+    const nav = this.router.getCurrentNavigation();
+    if (!nav) {
+      return false;
+    }
+    const state = nav.extras?.state as Record<string, unknown> | undefined;
+    if (state?.[EQUIPMENT_REPORT_RETURN_STATE_KEY] === true) {
+      return true;
+    }
+    if (nav.trigger !== 'popstate') {
+      return false;
+    }
+    const from = nav.previousNavigation?.finalUrl?.queryParams['from'];
+    const fromValue = Array.isArray(from) ? from[0] : from;
+    return fromValue === EQUIPMENT_REPORT_ORDER_SOURCE;
+  }
+
+  private restoreReportDate(iso: string): void {
+    const parts = this.hebrew.isoToHebrewParts(iso);
+    if (!parts) {
+      return;
+    }
+    this.ensureYearInOptions(parts.year);
+    this.dateForm.patchValue(
+      {
+        hebrewYear: parts.year,
+        hebrewMonth: parts.month,
+        hebrewDay: parts.day
+      },
+      { emitEvent: false }
+    );
+    this.syncHebrewSignals(parts.year, parts.month, parts.day);
+  }
+
+  private clearReturnScrollIfDateChanged(): void {
+    const { hebrewYear, hebrewMonth, hebrewDay } = this.dateForm.controls;
+    const iso = this.hebrewPartsToIso(
+      Number(hebrewYear.value),
+      Number(hebrewMonth.value),
+      Number(hebrewDay.value)
+    );
+    if (this.returnScrollIso !== null && iso === this.returnScrollIso) {
+      return;
+    }
+    this.clearReturnScroll();
+  }
+
+  private clearReturnScroll(): void {
+    this.returnScroll = null;
+    this.returnScrollIso = null;
+    this.returnScrollToken++;
+    this.ordersReadyForReturn = false;
+    this.inventoryReadyForReturn = false;
+  }
+
+  /**
+   * Scroll only after the refreshed report is in the DOM.
+   * Orders and the catalog can arrive separately; each one repositions once it has painted.
+   */
+  private onReturnDataReady(source: 'orders' | 'inventory'): void {
+    const context = this.returnScroll;
+    if (!context) {
+      return;
+    }
+    if (source === 'orders') {
+      this.ordersReadyForReturn = true;
+    } else {
+      this.inventoryReadyForReturn = true;
+    }
+    const token = this.returnScrollToken;
+    if (source === 'orders' || this.ordersReadyForReturn) {
+      this.scheduleReturnScroll(context, token);
+    }
+    if (this.ordersReadyForReturn && this.inventoryReadyForReturn) {
+      this.returnScroll = null;
+    }
+  }
+
+  private scheduleReturnScroll(
+    context: EquipmentReportReturnContext,
+    token: number,
+    attempt = 0
+  ): void {
+    afterNextRender(
+      () => {
+        if (token !== this.returnScrollToken) {
+          return;
+        }
+        if (this.loading()) {
+          if (attempt < 20) {
+            this.scheduleReturnScroll(context, token, attempt + 1);
+          }
+          return;
+        }
+        if (!this.findReturnAnchor(context) && attempt < 2) {
+          this.scheduleReturnScroll(context, token, attempt + 1);
+          return;
+        }
+        this.positionReturnScroll(context);
+      },
+      { injector: this.injector }
+    );
+  }
+
+  private positionReturnScroll(context: EquipmentReportReturnContext): void {
+    const target = this.findReturnAnchor(context);
+    if (!target) {
+      this.setPageScroll(context.scrollY);
+      return;
+    }
+    const delta = target.getBoundingClientRect().top - context.anchorViewportTop;
+    this.setPageScroll(this.pageScrollTop() + delta);
+  }
+
+  private findReturnAnchor(context: EquipmentReportReturnContext): HTMLElement | null {
+    if (context.anchorKey) {
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(context.anchorKey)
+          : context.anchorKey.replace(/["\\]/g, '\\$&');
+      const byKey = this.document.querySelector<HTMLElement>(
+        `[data-report-order-anchor="${escaped}"]`
+      );
+      if (byKey) {
+        return byKey;
+      }
+    }
+    if (context.orderId > 0) {
+      return this.document.querySelector<HTMLElement>(
+        `[data-report-order-id="${context.orderId}"]`
+      );
+    }
+    return null;
+  }
+
+  private pageScrollTop(): number {
+    const win = this.document.defaultView;
+    const scrolling = this.document.scrollingElement;
+    return Math.max(
+      win?.scrollY ?? 0,
+      scrolling?.scrollTop ?? 0,
+      this.document.documentElement?.scrollTop ?? 0
+    );
+  }
+
+  private setPageScroll(top: number): void {
+    const y = Math.max(0, top);
+    const win = this.document.defaultView;
+    win?.scrollTo(0, y);
+    const scrolling = this.document.scrollingElement;
+    if (scrolling) {
+      scrolling.scrollTop = y;
+    }
   }
 
   private buildReport(iso: string, orders: OrderDto[]): DailyEquipmentReport {

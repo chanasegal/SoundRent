@@ -4,6 +4,15 @@
   <!-- Page header -->
   <div class="mb-5 flex items-center justify-between gap-4">
     <div class="flex flex-wrap items-center gap-3">
+      @if (arrivedFromEquipmentReport) {
+        <button
+          type="button"
+          class="btn-primary"
+          (click)="backToEquipmentReport()"
+        >
+          ▶ חזרה לדוח ציוד
+        </button>
+      }
       <button
         type="button"
         class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:border-sky-400 hover:text-sky-700"

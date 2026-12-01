@@ -148,6 +148,10 @@
                     @if (customer.orderIds.length === 1) {
                       <a
                         [routerLink]="['/orders', customer.orderIds[0]]"
+                        [queryParams]="orderFormLinkQuery()"
+                        [attr.data-report-order-anchor]="reportOrderAnchor('outbound-header', customer.orderIds[0])"
+                        [attr.data-report-order-id]="customer.orderIds[0]"
+                        (click)="rememberReportOrderNavigation($event, customer.orderIds[0])"
                         class="customer-breakdown-card__order-link"
                       >
                         הזמנה #{{ customer.orderIds[0] }}
@@ -155,7 +159,14 @@
                     } @else if (customer.orderIds.length > 1) {
                       <span class="customer-breakdown-card__order-link">
                         הזמנות: @for (id of customer.orderIds; track id; let last = $last) {
-                          <a [routerLink]="['/orders', id]" class="customer-breakdown-card__order-id">{{ id }}</a>@if (!last) {<span>, </span>}
+                          <a
+                            [routerLink]="['/orders', id]"
+                            [queryParams]="orderFormLinkQuery()"
+                            [attr.data-report-order-anchor]="reportOrderAnchor('outbound-id', id)"
+                            [attr.data-report-order-id]="id"
+                            (click)="rememberReportOrderNavigation($event, id)"
+                            class="customer-breakdown-card__order-id"
+                          >{{ id }}</a>@if (!last) {<span>, </span>}
                         }
                       </span>
                     }
@@ -332,6 +343,10 @@
                           @if (customer.orderIds.length > 1) {
                             <a
                               [routerLink]="['/orders', item.orderId]"
+                              [queryParams]="orderFormLinkQuery()"
+                              [attr.data-report-order-anchor]="reportOrderAnchor('outbound-row', item.orderId, item.rowKey)"
+                              [attr.data-report-order-id]="item.orderId"
+                              (click)="rememberReportOrderNavigation($event, item.orderId)"
                               class="accessory-row__order-tag"
                             >
                               #{{ item.orderId }}
@@ -483,6 +498,10 @@
                     @if (customer.orderIds.length === 1) {
                       <a
                         [routerLink]="['/orders', customer.orderIds[0]]"
+                        [queryParams]="orderFormLinkQuery()"
+                        [attr.data-report-order-anchor]="reportOrderAnchor('returns-header', customer.orderIds[0])"
+                        [attr.data-report-order-id]="customer.orderIds[0]"
+                        (click)="rememberReportOrderNavigation($event, customer.orderIds[0])"
                         class="customer-breakdown-card__order-link"
                       >
                         הזמנה #{{ customer.orderIds[0] }}
@@ -490,7 +509,14 @@
                     } @else if (customer.orderIds.length > 1) {
                       <span class="customer-breakdown-card__order-link">
                         הזמנות: @for (id of customer.orderIds; track id; let last = $last) {
-                          <a [routerLink]="['/orders', id]" class="customer-breakdown-card__order-id">{{ id }}</a>@if (!last) {<span>, </span>}
+                          <a
+                            [routerLink]="['/orders', id]"
+                            [queryParams]="orderFormLinkQuery()"
+                            [attr.data-report-order-anchor]="reportOrderAnchor('returns-id', id)"
+                            [attr.data-report-order-id]="id"
+                            (click)="rememberReportOrderNavigation($event, id)"
+                            class="customer-breakdown-card__order-id"
+                          >{{ id }}</a>@if (!last) {<span>, </span>}
                         }
                       </span>
                     }

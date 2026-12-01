@@ -79,6 +79,11 @@ import { InventoryDefinitionDto } from '../../core/models/inventory-definition.m
 import { AccessorySerialOptionDto } from '../../core/models/accessory-inventory.model';
 import { BlockedDateDto, findBlockedDateForIso } from '../../core/models/blocked-date.model';
 import { CalendarViewStateService } from '../../core/services/calendar-view-state.service';
+import {
+  EQUIPMENT_REPORT_ORDER_SOURCE,
+  EQUIPMENT_REPORT_RETURN_STATE_KEY,
+  EquipmentReportNavigationService
+} from '../../core/services/equipment-report-navigation.service';
 import { DataService } from '../../core/services/data.service';
 import { EquipmentDefinitionsStore } from '../../core/services/equipment-definitions.store';
 import { InventoryDefinitionsStore } from '../../core/services/inventory-definitions.store';
@@ -258,6 +263,7 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   private readonly maintenanceSync = inject(EquipmentMaintenanceSyncService);
   private readonly ordersSync = inject(OrdersSyncService);
   private readonly calendarView = inject(CalendarViewStateService);
+  private readonly reportNav = inject(EquipmentReportNavigationService);
   private readonly systemContext = inject(SystemContextService);
   private readonly orderDraft = inject(OrderDraftService);
   private readonly location = inject(Location);
@@ -3692,9 +3698,19 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     });
   }
 
+  /** True only when this order was opened from an equipment-report order link. */
+  protected get arrivedFromEquipmentReport(): boolean {
+    return this.route.snapshot.queryParamMap.get('from') === EQUIPMENT_REPORT_ORDER_SOURCE;
+  }
+
   /** Save (with duplicate-shift confirm) then return to the board. */
   protected backToDashboard(): void {
     this.persistThenLeave(() => this.navigateToDashboard());
+  }
+
+  /** Save pending edits, then return to the equipment report that opened this order. */
+  protected backToEquipmentReport(): void {
+    this.persistThenLeave(() => this.navigateToEquipmentReport());
   }
 
   /** Backup form state and return to the board without discarding the draft. */
@@ -3703,8 +3719,9 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
   }
 
   /**
-   * Shared exit path for "חזרה ללוח" / "מזער": auto-save, and if another order
-   * already occupies the selected shift, ask before leaving so Cancel stays on the form.
+   * Shared exit path for "חזרה ללוח", "חזרה לדוח ציוד", and "מזער": auto-save,
+   * and if another order already occupies the selected shift, ask before leaving
+   * so Cancel stays on the form.
    */
   private persistThenLeave(onComplete: () => void): void {
     // Soft-save warning dialogs own the leave decision — don't navigate away underneath them.
@@ -3804,6 +3821,27 @@ export class OrderFormComponent implements OnInit, OnDestroy, CanComponentDeacti
     }
     void this.router.navigate(['/dashboard'], {
       queryParams: date ? { date } : this.calendarView.dashboardQueryParams()
+    });
+  }
+
+  private navigateToEquipmentReport(): void {
+    if (!this.reportNav.peek()) {
+      const reportDate = this.route.snapshot.queryParamMap.get('reportDate')?.trim() ?? '';
+      const idParam = this.route.snapshot.paramMap.get('id');
+      const orderId =
+        this.editingId() ?? (idParam && /^\d+$/.test(idParam) ? Number(idParam) : 0);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(reportDate)) {
+        this.reportNav.remember({
+          selectedIso: reportDate,
+          orderId,
+          anchorKey: '',
+          scrollY: 0,
+          anchorViewportTop: 0
+        });
+      }
+    }
+    void this.router.navigate(['/admin/equipment-report'], {
+      state: { [EQUIPMENT_REPORT_RETURN_STATE_KEY]: true }
     });
   }
 
